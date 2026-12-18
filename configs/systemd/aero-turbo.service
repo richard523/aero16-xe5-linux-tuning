@@ -1,12 +1,11 @@
 [Unit]
 Description=GCC Turbo preset at boot (fans 100%, PL 80/115, perf policy, EC boost 2)
 Documentation=https://github.com/richard523/aero16-xe5-linux-tuning
-# Ordering matters: cpu-performance.service owns PL/governor, nvidia-oc.service
-# owns the clock offset, aorusctld owns the fans. Turbo must run last so it can
-# take the fans over deliberately (it stops aorusctld, which would otherwise
-# re-assert its own curve within ~2 s).
-After=graphical.target cpu-performance.service nvidia-oc.service aorusctld.service
-Wants=cpu-performance.service nvidia-oc.service
+# cpu-performance.service owns PL/governor and aorusctld owns the fans. Turbo
+# takes the fans over deliberately. nvidia-oc.service applies the GPU offset
+# independently through the session display; do not order Turbo behind its wait.
+After=graphical.target cpu-performance.service aorusctld.service
+Wants=cpu-performance.service
 ConditionPathExists=/dev/nvidia0
 
 [Service]

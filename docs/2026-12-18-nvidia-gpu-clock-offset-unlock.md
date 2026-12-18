@@ -1,8 +1,16 @@
-# Yes, the NVIDIA GPU can be boosted - just not by power. NV-CONTROL clock offset via a headless Coolbits X server
+# Yes, the NVIDIA GPU can be boosted - just not by power. NV-CONTROL clock offset via an X display
 
-Date: 2026-12-18 (01:05 session)
+Date: 2026-12-18 (01:05 session; session-display fix added later the same day)
 System: AERO 16 XE5, i7-12700H, RTX 3070 Ti Laptop, driver 620.85.02 (open
 kernel modules), BIOS FB09, on AC, niri session.
+
+> **Current implementation:** the service now uses the existing session display
+> through `nvidia-oc-session`; it does not start a second Xorg. The original
+> headless server caused a niri DRM pause/GDM sign-out. See
+> [`2026-12-18-nvidia-oc-session-display-fix.md`](2026-12-18-nvidia-oc-session-display-fix.md)
+> for the root cause, failed Xorg flags, current units, and verification. The
+> headless configuration below is retained only as history and an explicit
+> legacy fallback.
 
 This corrects the conclusion in [`2026-12-18-gcc-turbo-equivalent-cpu-gpu-boost.md`](2026-12-18-gcc-turbo-equivalent-cpu-gpu-boost.md)
 ("GPU has no clock headroom"). That was true for `nvidia-smi`, and wrong for the
@@ -46,7 +54,24 @@ The `clocks.max.sm` change is the clean proof: it is readable with plain
 load at all. The 1830 MHz figure was measured on a glmark2 load, i.e. +12% over
 the stock ceiling at essentially the same power.
 
-## How it works, and why the X server is needed
+## Current control channel: the existing session display
+
+NV-CONTROL is still an X extension, but a second X server is not required on
+this machine. The existing niri session's Xwayland display `:0` exposes the
+NVIDIA NV-CONTROL target. Unprivileged writes are denied; a root write through
+that display is accepted. `nvidia-oc-session` discovers an active user-owned
+NVIDIA display, temporarily authorizes root with `xhost`, writes and reads back
+both offsets, then revokes root's authorization. It uses `flock` to serialize
+writers and never starts Xorg.
+
+`nvidia-oc.service` is now an oneshot which runs that helper with a 120-second
+wait for a display. `aero-turbo.service` is deliberately independent of it, so
+CPU/fan Turbo cannot be delayed by GPU/display initialization. The old headless
+Xorg configuration is only an explicit `--headless`/`AERO_ALLOW_HEADLESS=1`
+fallback. See the [session-display fix note](2026-12-18-nvidia-oc-session-display-fix.md)
+for the tested commands and the no-login boot limitation.
+
+## Original headless implementation (historical; superseded)
 
 NV-CONTROL is an X extension. There is no NVML equivalent for clock offsets, so
 the driver will only accept them through an X server that owns the NVIDIA
@@ -77,7 +102,8 @@ alive. No vBIOS or other persistent GPU firmware image is written.
 ```sh
 sudo nvidia-oc on                    # +150 MHz core (default)
 sudo nvidia-oc on --core 200         # more, at your own risk
-sudo nvidia-oc off                   # offsets to 0, control server stopped
+sudo nvidia-oc off                   # offsets to 0; stops the boot service for this session
+sudo nvidia-oc set --core 150 --mem 0 # apply through the session without changing service state
 nvidia-oc status                     # offset, current/table clock, power, temp
 ```
 
@@ -86,16 +112,18 @@ Wired into Turbo so one command still does everything:
 ```sh
 sudo aero-turbo on     # fans 100%, PL 80/115, perf governor/EPP, EC boost 2,
                        # GPU +150 MHz -> max SM 1785 MHz
-sudo aero-turbo off    # fans/power/boost back; leaves the boot GPU baseline intact
+sudo aero-turbo off    # fans/power/boost back; leaves the separate boot GPU baseline intact
 ```
 
-Override the offset for Turbo with `GPU_OC_MHZ=200 sudo aero-turbo on`.
+Override the offset for a manual Turbo call with `sudo GPU_OC_MHZ=200 aero-turbo on`.
+The boot value is owned by `/etc/nvidia-oc.conf`, not by that one-shot override.
 
-The initial session-only version was verified end to end: `on` -> `max_sm=1785`,
-offset `150`, `fan_custom_speed=229`, `gpu_boost=2`; `off` -> `max_sm=1635`,
-**0 leftover Xorg**, `aorusctld` active, `gpu_boost=0`. After boot persistence
-was added, `aero-turbo off` deliberately leaves the baseline offset alone; use
-`sudo nvidia-oc off` to remove it explicitly.
+The original headless version was verified end to end. The current session
+version was also tested through service restarts and manual `nvidia-oc`
+`off`/`on`/`set`: off returned the table to 1635 MHz, on restored 1785 MHz, and
+`aero-turbo off` deliberately left the baseline at 1785 MHz. Both paths kept
+the same niri session and left no Xorg process or root xhost authorization. See
+the [verification table](2026-12-18-nvidia-oc-session-display-fix.md#verification-performed).
 
 ## Honest limits and risks
 
@@ -107,25 +135,29 @@ was added, `aero-turbo off` deliberately leaves the baseline offset alone; use
   the clock actually reached varies with the workload and I have not shown a
   long-run stable configuration. This GPU has an Xid-109 CTX-SWITCH-TIMEOUT
   history on this box; treat any offset as an experiment, not a default.
-- **Persistence: added on request (01:05), as a baseline rather than part of
-  Turbo.** `nvidia-oc.service` (enabled, `WantedBy=graphical.target`) runs Xorg in
-  the foreground so systemd supervises it, and applies the offset from
-  `/etc/nvidia-oc.conf` (`GPU_OC_CORE=150`) via `ExecStartPost`. Verified by
-  `systemctl restart nvidia-oc.service` (boot-like): `clocks.max.sm` back to 1785
-  with offset 150. The offset is cleared by `ExecStop`, which runs while the
-  server is still alive - `ExecStopPost` would be too late, and this was proven
-  the hard way (see below). To change or drop it: edit `/etc/nvidia-oc.conf`,
-  or `sudo nvidia-oc off` for this session.
-- **Turbo boot persistence was added later.** `aero-turbo.service` is enabled
-  on the source machine and was verified active after reboot. The GPU offset is
-  a separate baseline; see the [Turbo note](2026-12-18-gcc-turbo-equivalent-cpu-gpu-boost.md).
+- **Persistence: baseline, now session-based.** `nvidia-oc.service` (enabled,
+  `WantedBy=graphical.target`) is a oneshot which applies `/etc/nvidia-oc.conf`
+  (`GPU_OC_CORE=150` on the source machine) through `nvidia-oc-session`;
+  `ExecStop` writes zero. It waits up to 120 seconds for an active user-owned
+  NVIDIA display and never starts Xorg. Service restart and manual
+  clear/restore tests passed; a real reboot after this redesign has not yet
+  been performed. The earlier reboot verified the previous headless unit, not
+  this replacement. To change or drop the offset, edit `/etc/nvidia-oc.conf`
+  or use `sudo nvidia-oc off` for this session.
+- **Turbo boot persistence is enabled on the source machine.**
+  `aero-turbo.service` applies the CPU/fan preset independently of the GPU
+  service. The GPU offset remains a separate baseline; `aero-turbo off` leaves
+  that baseline alone, while `nvidia-oc off` clears it explicitly. See the
+  [Turbo note](2026-12-18-gcc-turbo-equivalent-cpu-gpu-boost.md).
 - **The memory offset looks inverted.** `+500` on
   `GPUMemoryTransferRateOffsetAllPerformanceLevels` moved the reported memory
   clock from 6001 to **5501** MHz, i.e. exactly -500. Sign convention unexplained,
   so it is forced to 0 in the tool and left alone.
-- **A second X server is running while an offset is active** (~30-60 MB RSS, one
-  extra DRM handle). It coexisted with niri throughout, with no display
-  disturbance observed on the desktop displays.
+- **No second X server is running in the current design.** The old headless
+  server's initial probe enumerated both NVIDIA and Intel DRM cards and was
+  immediately followed by niri `Page flip commit failed ... Permission denied`,
+  a roughly six-second pause, and a GDM greeter. `AutoAddGPU=false` and
+  `AutoBindGPU=false` did not prevent that initial probe and were reverted.
 - **Bugs found in my own tooling, all fixed:**
   - `nvidia-settings` exits 0 even when it cannot open the display, so "is the
     control server up?" answered *up* for a dead server. It now checks the process.
@@ -147,6 +179,11 @@ was added, `aero-turbo off` deliberately leaves the baseline offset alone; use
 
 ## Files
 
-- `/etc/X11/nvidia-oc.conf` (new: headless Coolbits control server)
-- `/usr/local/bin/nvidia-oc` (new: `on` / `off` / `status`)
-- `/usr/local/bin/aero-turbo` (now applies/clears the offset too)
+- `/usr/local/bin/nvidia-oc-session` (current: existing-session NV-CONTROL helper)
+- `/usr/local/bin/nvidia-oc` (compatibility wrapper: `on` / `off` / `set` / `status`)
+- `/usr/local/bin/aero-turbo` (CPU/fan Turbo; manual GPU offset through the helper)
+- `/etc/systemd/system/nvidia-oc.service` (current: independent session-based oneshot)
+- `/etc/systemd/system/aero-turbo.service` (current: no dependency on the GPU service)
+- `/etc/nvidia-oc.conf` (boot offset defaults)
+- `/etc/X11/nvidia-oc.conf` (legacy explicit-headless fallback only)
+- `2026-12-18-nvidia-oc-session-display-fix.md` (incident, fix, and verification)

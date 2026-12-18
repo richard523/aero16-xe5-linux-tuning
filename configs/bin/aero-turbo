@@ -102,10 +102,18 @@ do_on() {
   set_cpu_perf
   [ -w "$AORUS/gpu_boost" ] && echo 2 > "$AORUS/gpu_boost" 2>/dev/null || true
   nvidia-smi -rgc >/dev/null 2>&1 || true       # a stale lock could cap the SM clock
-  # clocks: the only GPU knob this vBIOS leaves us. +150 MHz took the SM table
-  # from 1635 to 1785 MHz (verified 2026-12-18); the power limit stays 80 W.
-  if [ -x /usr/local/bin/nvidia-oc ]; then
-    /usr/local/bin/nvidia-oc on --core "${GPU_OC_MHZ:-150}" >/dev/null 2>&1 &&       echo "aero-turbo: GPU clock offset +${GPU_OC_MHZ:-150} MHz (max SM $(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits) MHz)"
+  # At boot nvidia-oc.service owns the GPU offset independently. Manual calls
+  # use the existing session display; the old headless Xorg is explicit fallback.
+  if [ "${AERO_TURBO_FROM_UNIT:-0}" != "1" ]; then
+    if [ -x /usr/local/bin/nvidia-oc-session ] && [ "${AERO_ALLOW_HEADLESS:-0}" != "1" ]; then
+      if /usr/local/bin/nvidia-oc-session set --core "${GPU_OC_MHZ:-150}" --mem 0 --wait 0; then
+        echo "aero-turbo: GPU clock offset +${GPU_OC_MHZ:-150} MHz (max SM $(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits) MHz)"
+      else
+        echo "aero-turbo: warning - GPU offset not applied; no session display (explicit fallback: AERO_ALLOW_HEADLESS=1)" >&2
+      fi
+    elif [ -x /usr/local/bin/nvidia-oc ]; then
+      /usr/local/bin/nvidia-oc on --headless --core "${GPU_OC_MHZ:-150}" >/dev/null 2>&1 &&       echo "aero-turbo: GPU clock offset +${GPU_OC_MHZ:-150} MHz (max SM $(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits) MHz)"
+    fi
   fi
   echo "aero-turbo: on - fans 100%, PL1 ${PL1_W}W / PL2 ${PL2_W}W, performance governor/EPP, EC boost 2"
 }
@@ -135,7 +143,9 @@ do_status() {
     "$(grep -i 'Notebook Dynamic Boost' /proc/driver/nvidia/gpus/*/power 2>/dev/null | awk '{print $NF}')" \
     "$(systemctl is-active nvidia-powerd 2>/dev/null)" \
     "$(cat "$AORUS/gpu_boost" 2>/dev/null || echo n/a)"
-  if [ -x /usr/local/bin/nvidia-oc ]; then
+  if [ -x /usr/local/bin/nvidia-oc-session ]; then
+    /usr/local/bin/nvidia-oc-session status 2>/dev/null | sed 's/^/  /'
+  elif [ -x /usr/local/bin/nvidia-oc ]; then
     echo "  $(/usr/local/bin/nvidia-oc status 2>/dev/null | head -1)"
     echo "  $(/usr/local/bin/nvidia-oc status 2>/dev/null | sed -n '2p')"
   fi

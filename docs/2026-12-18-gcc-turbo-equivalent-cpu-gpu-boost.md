@@ -8,6 +8,14 @@ The question: research GCC properly, map every mode onto Linux, and work out
 how to "Turbo" and boost the processor and the GPU. The answer turned out to be
 one part mapping, one part measurement, and one part honest no.
 
+> **Current GPU/Turbo implementation (later on 2026-12-18):** the NVIDIA offset
+> uses the existing session display through `nvidia-oc-session`, not a second
+> headless Xorg. The old server caused a niri pause and GDM sign-out;
+> `AutoAddGPU=false`/`AutoBindGPU=false` did not fix its initial DRM probe and
+> were reverted. CPU/fan Turbo and the GPU baseline now start independently.
+> See [`2026-12-18-nvidia-oc-session-display-fix.md`](2026-12-18-nvidia-oc-session-display-fix.md)
+> for the incident and the full verification table.
+
 ## What GCC's modes are documented to change
 
 From Gigabyte's own material and the manual, plus reviews of this exact model:
@@ -49,7 +57,7 @@ the base TGP, the 105 W is the ceiling boost may reach.
 | GPU power limit | vBIOS TGP + Dynamic Boost | `nvidia-smi -pl` | **refused by this vBIOS** |
 | Dynamic Boost | EC `GPU_QBOOST` + `nvidia-powerd` | `gpu_boost` node + `nvidia-powerd.service` | both available, 0-2 verified |
 | GPU clock ceiling | SM clock table | `nvidia-smi -lgc` / `-rgc` | verified; already maxed in load |
-| GPU clock offset | NV-CONTROL/Coolbits | `nvidia-oc` (headless Coolbits X + root) | **works**: 1635 -> 1785 MHz |
+| GPU clock offset | NV-CONTROL/Coolbits | `nvidia-oc-session` through the existing session display + root | **works**: 1635 -> 1785 MHz; no second Xorg |
 | Battery charge limit | EC 0x65/0x64 | `aorusctl fan charge-limit` | verified both ways |
 | Per-key RGB | GCC renders it on Windows | OpenRGB, basic effects only | no equivalent for per-key |
 | Auto-OC / "AutoDriver" | GCC's own tuning loop | none | manual only |
@@ -118,9 +126,12 @@ util 97%   power 41-42 W   sm 1635 MHz   pstate P0   SW power cap: Not Active
 1. **`nvidia-smi` has no clock headroom** - but the *driver* does. The card
    reaches its stock SM ceiling (1635 MHz) at half the power budget, and `-lgc`
    can only cap. **CORRECTION (01:05, same night):** NV-CONTROL clock offsets
-   *do* work on this GPU through a headless Coolbits X server as root, and moved
-   the ceiling 1635 -> 1785 MHz (+150) / 1830 MHz measured (+200). See
-   [`2026-12-18-nvidia-gpu-clock-offset-unlock.md`](2026-12-18-nvidia-gpu-clock-offset-unlock.md).
+   *do* work on this GPU through NV-CONTROL as root, and moved the ceiling
+   1635 -> 1785 MHz (+150) / 1830 MHz measured (+200). The original headless
+   Coolbits X server was replaced by the existing session display after it
+   caused a niri sign-out. See
+   [`2026-12-18-nvidia-gpu-clock-offset-unlock.md`](2026-12-18-nvidia-gpu-clock-offset-unlock.md)
+   and [`2026-12-18-nvidia-oc-session-display-fix.md`](2026-12-18-nvidia-oc-session-display-fix.md).
 2. **The 80 W cap only matters for compute-heavy work** (heavy shaders, RT,
    CUDA, high-resolution gaming with all effects). That is exactly where
    Dynamic Boost's extra 25 W would land, and exactly the case a spinning cube
@@ -129,8 +140,10 @@ util 97%   power 41-42 W   sm 1635 MHz   pstate P0   SW power cap: Not Active
 Verified available for the GPU, today: `nvidia-smi -lgc`/`-rgc` (works),
 `--lock-memory-clocks`/`--reset-memory-clocks` (works). Verified dead:
 `nvidia-smi -pl` (vBIOS refusal), `nvidia-smi -ac` (**deprecated** in 620.x -
-"Requested functionality has been deprecated"), `nvidia-settings` offsets
-(needs an NVIDIA-owned X screen; this is niri).
+"Requested functionality has been deprecated"), and unprivileged
+`nvidia-settings` offset writes (permission denied). Root writes through the
+existing session's NVIDIA NV-CONTROL target do work; the helper handles the
+temporary authorization and cleanup.
 
 ## The Turbo entry point: `aero-turbo`
 
@@ -164,14 +177,17 @@ reset -> power policy -> boost off -> **daemon last**, and it was re-tested
 
 `aero-turbo.service` is **enabled** (`WantedBy=graphical.target`, `Type=oneshot`,
 `RemainAfterExit=yes`) and runs `aero-turbo on`; `ExecStop` runs `aero-turbo off`.
-Ordering is the whole point - it starts `After=graphical.target
-cpu-performance.service nvidia-oc.service aorusctld.service`, so the power
-policy, the clock offset and the fan daemon are all up before Turbo takes the
-fans over (it stops `aorusctld`, which would otherwise re-assert its curve
-within ~2 s). `ExecStart` carries a leading `-` because booting on battery must
+Ordering is deliberately split. Turbo starts `After=graphical.target
+cpu-performance.service aorusctld.service` and wants the CPU policy service, so
+the power policy and fan daemon are ready before Turbo takes the fans over (it
+stops `aorusctld`, which would otherwise re-assert its curve within ~2 s).
+`nvidia-oc.service` applies the GPU baseline independently through the existing
+session display; Turbo has no `After=` or `Wants=` dependency on it. This keeps
+a display wait from delaying CPU/fan Turbo and keeps the retired headless Xorg
+out of boot. `ExecStart` carries a leading `-` because booting on battery must
 not leave a failed unit - `aero-turbo` refuses there on purpose.
 
-Running state after enabling, which is also what boots:
+Running state after enabling (the intended boot state; see the reboot caveat below):
 
 ```
 aero-turbo.service   active / enabled      nvidia-oc.service  active / enabled
@@ -180,8 +196,10 @@ cpu   PL1/PL2 80/115 W on BOTH RAPL domains, governor/epp = performance
 aorusctld            inactive (stood down by design, still enabled)
 ```
 
-A reboot at 2026-12-18 01:04 subsequently confirmed both units active/enabled
-and the GPU maximum SM clock at 1785 MHz.
+A reboot at 2026-12-18 01:04 confirmed both units active/enabled and the GPU
+maximum SM clock at 1785 MHz **with the previous headless GPU unit**. It
+predates the session-display redesign and is not a reboot test of the current
+units.
 
 Undo: `sudo aero-turbo off` also disables the boot unit (so the next login does
 not silently return to Turbo); `sudo systemctl disable --now aero-turbo.service`
@@ -200,6 +218,31 @@ Three more bugs this round, all from testing rather than reading:
   duty 151). `off` now does `reset-failed`, restart, wait, verify, retry, and
   warns if the daemon still does not come back.
 
+## Session-disruption fix and current verification
+
+The old `nvidia-oc.service` started headless `Xorg :2`. Its initial probe
+enumerated both the NVIDIA and Intel DRM devices; niri then logged `Page flip
+commit failed ... Permission denied`, paused for about six seconds, and GDM
+presented a greeter. `AutoAddGPU=false` and `AutoBindGPU=false` were tested and
+failed because the initial probe happens before any screen exists; both changes
+were reverted.
+
+The replacement helper uses the active user-owned `:0` display, temporarily
+authorizes root with `xhost`, writes and reads back the NV-CONTROL offsets, and
+revokes root afterward. It never starts Xorg. Service restarts plus manual
+`nvidia-oc off`/`on`/`set` and `aero-turbo off`/`on` all kept the same niri
+process and login session, produced no new DRM/page-flip errors, and left no
+Xorg process or root xhost entry. Off returned the GPU table to 1635 MHz; on
+restored +150 MHz/1785 MHz. Final readback was PL1/PL2 80/115 W on both RAPL
+domains, performance governor/EPP, fan duty 229, EC `gpu_boost=2`, and both
+units active/enabled. `aero-turbo off` leaves the separate GPU baseline intact.
+
+A real reboot has not been performed since this redesign. The session helper
+waits up to 120 seconds for an active user-owned NVIDIA display; without a
+login it can fail rather than falling back to the disruptive headless server.
+See [`2026-12-18-nvidia-oc-session-display-fix.md`](2026-12-18-nvidia-oc-session-display-fix.md)
+for details.
+
 ## What this cannot do, stated plainly
 
 - **No safe CPU clock increase found**: higher PL values are writable but
@@ -217,5 +260,9 @@ Three more bugs this round, all from testing rather than reading:
 
 ## Files
 
-- `/usr/local/bin/aero-turbo` (new: `on` / `off` / `status`)
+- `/usr/local/bin/aero-turbo` (`on` / `off` / `status`)
+- `/usr/local/bin/nvidia-oc-session` (current session-display GPU helper)
+- `/usr/local/bin/nvidia-oc` (compatibility wrapper)
+- `/etc/systemd/system/aero-turbo.service` and `nvidia-oc.service` (independent boot units)
+- `2026-12-18-nvidia-oc-session-display-fix.md` (sign-out root cause and verification)
 - `glmark2` installed (load generator used for the 97% / 42 W measurement)

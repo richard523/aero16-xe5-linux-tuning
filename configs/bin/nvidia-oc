@@ -5,14 +5,16 @@
 # ("Changing power management limit is not supported"), and -lgc can only cap a
 # clock. The one NVIDIA knob that still moves is NV-CONTROL's clock offset, and
 # the driver only exposes it on an X server that owns the GPU with
-# `Option "Coolbits" "28"`, writable by root. So this starts a headless Xorg
-# (no scanout, UseDisplayDevice none) purely as a control channel, sets the
-# offset, and leaves the server up while the offset is in force. Without a
-# service, the offset dies with the server; nvidia-oc.service keeps it alive
-# at boot. Review the PCI BusID, display number, and Xorg flags before reuse.
+# `Option "Coolbits" "28"`, writable by root. By default this uses the existing
+# session display through nvidia-oc-session, temporarily authorizing root with
+# xhost and revoking it afterward. This avoids a second Xorg probing the Intel
+# DRM device and pausing niri. --headless retains the old second-Xorg fallback
+# for experts who explicitly accept that risk. Review the PCI BusID, display
+# number, and Xorg flags before reuse; the redesigned service never uses them.
 #
-#   sudo nvidia-oc on [--core N] [--mem N]   default +150 core, +0 memory
-#   sudo nvidia-oc off                       offsets to 0, control server stopped
+#   sudo nvidia-oc on [--core N] [--mem N] [--headless]   default +150 core, +0 memory
+#   sudo nvidia-oc off                       offsets to 0, boot service stopped
+#   sudo nvidia-oc set [--core N] [--mem N] [--headless]  apply without changing service state
 #   nvidia-oc status
 #
 # Verified 2026-12-18: core +200 moved the SM clock 1635 -> 1830 MHz on a
@@ -45,18 +47,32 @@ start_server() {
 
 do_on() {
   need_root
-  local core=150 mem=0
+  local core=150 mem=0 headless=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --core) core="${2:-150}"; shift ;;
       --mem)  mem="${2:-0}"; shift ;;
+      --headless) headless=1 ;;
       *) echo "nvidia-oc: unknown option $1" >&2; exit 2 ;;
     esac
     shift
   done
-  # The systemd unit, when installed, is the single owner of the control server:
-  # start it rather than backgrounding a second Xorg on the same display.
-  if systemctl cat nvidia-oc.service >/dev/null 2>&1; then
+  if [ "$headless" -eq 0 ] && [ -x /usr/local/bin/nvidia-oc-session ]; then
+    /usr/local/bin/nvidia-oc-session set --core "$core" --mem "$mem" --wait 0 || return $?
+    # `off` stops the oneshot; bring it back so its enabled/active state and
+    # ExecStop continue to describe the offset just applied. The service reads
+    # its own defaults first, so reapply an explicit manual override afterward.
+    if systemctl cat nvidia-oc.service >/dev/null 2>&1 &&
+       ! systemctl is-active --quiet nvidia-oc.service 2>/dev/null; then
+      systemctl start nvidia-oc.service >/dev/null 2>&1 || return 1
+      /usr/local/bin/nvidia-oc-session set --core "$core" --mem "$mem" --wait 0 || return $?
+    fi
+    return 0
+  fi
+  # Explicit headless mode is independent of the redesigned session service.
+  if [ "$headless" -eq 1 ]; then
+    start_server || exit 1
+  elif systemctl cat nvidia-oc.service >/dev/null 2>&1; then
     systemctl is-active --quiet nvidia-oc.service || systemctl start nvidia-oc.service >/dev/null 2>&1
     local i
     for i in $(seq 1 20); do server_up && break; sleep 0.5; done
@@ -75,6 +91,10 @@ do_on() {
 
 do_off() {
   need_root
+  if ! server_up && [ -x /usr/local/bin/nvidia-oc-session ]; then
+    /usr/local/bin/nvidia-oc-session set --core 0 --mem 0 --wait 0
+    return $?
+  fi
   if server_up; then
     env -u LD_LIBRARY_PATH HOME=/root $NS -a GPUGraphicsClockOffsetAllPerformanceLevels=0 \
                                             -a GPUMemoryTransferRateOffsetAllPerformanceLevels=0 >/dev/null 2>&1
@@ -84,6 +104,10 @@ do_off() {
 }
 
 do_status() {
+  if ! server_up && [ -x /usr/local/bin/nvidia-oc-session ]; then
+    /usr/local/bin/nvidia-oc-session status
+    return $?
+  fi
   if server_up; then
     echo "control server $DISP: up"
     echo "  core offset   $(CORE_CUR) MHz"
@@ -96,20 +120,24 @@ do_status() {
   echo "  power limit settable: no (vBIOS refuses nvidia-smi -pl)"
 }
 
-# Apply offsets only, assuming the control server is already up. This is what
-# nvidia-oc.service calls, so the X server is supervised by systemd instead of
-# being backgrounded by this script.
+# Apply offsets without changing the service state. The normal path uses the
+# existing session display; --headless is the explicit old-Xorg fallback.
 do_set() {
   need_root
-  local core=0 mem=0
+  local core=0 mem=0 headless=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --core) core="${2:-0}"; shift ;;
       --mem)  mem="${2:-0}"; shift ;;
+      --headless) headless=1 ;;
       *) echo "nvidia-oc: unknown option $1" >&2; exit 2 ;;
     esac
     shift
   done
+  if [ "$headless" -eq 0 ] && [ -x /usr/local/bin/nvidia-oc-session ]; then
+    /usr/local/bin/nvidia-oc-session set --core "$core" --mem "$mem" --wait 0
+    return $?
+  fi
   server_up || { echo "nvidia-oc: no control server on $DISP" >&2; exit 1; }
   env -u LD_LIBRARY_PATH HOME=/root $NS -a "GPUGraphicsClockOffsetAllPerformanceLevels=$core" \
                                           -a "GPUMemoryTransferRateOffsetAllPerformanceLevels=$mem" >/dev/null 2>&1
@@ -121,13 +149,18 @@ case "${1:-status}" in
   on)     shift; do_on "$@" ;;
   off)
     need_root
+    headless_off=0
+    if server_up; then
+      do_off
+      headless_off=1
+    fi
     if systemctl is-active --quiet nvidia-oc.service 2>/dev/null; then
-      systemctl stop nvidia-oc.service          # stop clears the offset too
+      systemctl stop nvidia-oc.service          # stop clears the session offset too
       echo "nvidia-oc: service stopped, offsets cleared"
-    else
+    elif [ "$headless_off" -eq 0 ]; then
       do_off
     fi ;;
   set)    shift; do_set "$@" ;;
   status) do_status ;;
-  *)      echo "usage: nvidia-oc {on [--core N] [--mem N]|off|set --core N|status}" >&2; exit 2 ;;
+  *)      echo "usage: nvidia-oc {on [--core N] [--mem N] [--headless]|off|set [--core N] [--mem N] [--headless]|status}" >&2; exit 2 ;;
 esac

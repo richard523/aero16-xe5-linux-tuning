@@ -14,7 +14,8 @@ repository.
 |---|---|
 | [GCC replacement](docs/2026-12-18-aorusctl-gigabyte-gcc-replacement.md) | `gigabyte-laptop-wmi` and `aorusctl`, verified fan/charge/boost controls, firmware limitations, Dynamic Boost, and vBIOS research |
 | [Turbo, CPU, and GPU](docs/2026-12-18-gcc-turbo-equivalent-cpu-gpu-boost.md) | GCC-to-Linux mapping, `aero-turbo`, boot persistence, load measurements, and the final CPU thermal/multiplier-lock investigation |
-| [NVIDIA clock offset](docs/2026-12-18-nvidia-gpu-clock-offset-unlock.md) | NV-CONTROL through a headless Coolbits X server, measured SM-clock changes, risks, and service persistence |
+| [NVIDIA clock offset](docs/2026-12-18-nvidia-gpu-clock-offset-unlock.md) | NV-CONTROL through the existing session display, measured SM-clock changes, risks, service persistence, and the original headless investigation |
+| [NVIDIA session-display fix](docs/2026-12-18-nvidia-oc-session-display-fix.md) | The niri/GDM sign-out root cause, failed Xorg flags, safe helper design, independent boot units, and verification results |
 | [CPU RAPL background](docs/cpu-rapl-background.md) | Why both MSR and MMIO power-limit interfaces matter, plus the later correction to the earlier CPU-ceiling conclusion |
 
 ## Measured result on the source machine
@@ -29,11 +30,14 @@ repository.
   overclock or firmware-protection bypass is included as a persistent setting.
 - **GPU:** the stock vBIOS refuses `nvidia-smi -pl`. NV-CONTROL offsets did work:
   **+150 MHz** moved the reported maximum SM clock from **1635 to 1785 MHz**;
-  +200 MHz reached 1830 MHz in a short glmark2 run. Long-run stability and the
-  Dynamic Boost power payoff were not proven.
+  +200 MHz reached 1830 MHz in a short glmark2 run. The current helper uses the
+  existing session display and starts no second Xorg. Long-run stability and
+  the Dynamic Boost power payoff were not proven.
 - **Boot:** on the source machine, `nvidia-oc.service` and `aero-turbo.service`
-  were enabled and verified active after reboot. The GPU offset is a baseline;
-  Turbo is a separate mode.
+  are enabled and passed active-service restart and manual-path tests. The GPU
+  offset is a baseline; CPU/fan Turbo is independent. An earlier reboot verified
+  the previous headless design; the session-display replacement has **not** yet
+  had a real reboot test.
 
 ## Safety and scope
 
@@ -48,9 +52,15 @@ versions named in the notes**. They are not universal instructions.
 - The public `configs/nvidia-oc.conf` deliberately defaults to `GPU_OC_CORE=0`.
   The source machine's tested value was 150; choosing any nonzero offset is an
   experimental overclock.
-- The NVIDIA reference unit retains the original headless Xorg flags, including
-  `-ac`. `-nolisten tcp` does not remove local X access implications; review
-  those flags before reuse.
+- The current NVIDIA reference unit never starts Xorg. The legacy
+  `xorg-nvidia-oc.conf` and explicit `--headless` fallback retain the original
+  flags, including `-ac`; they are not used by default and can disturb niri.
+  `-nolisten tcp` does not remove local X access implications. The session
+  helper temporarily authorizes root with `xhost` and revokes it afterward;
+  review that trust boundary before reuse.
+- The session service waits up to 120 seconds for an active user-owned NVIDIA
+  display. Without a timely login it can fail rather than starting the old
+  headless server; systems without automatic login need a login-session trigger.
 - No vBIOS image was edited or flashed. The ROM image is not included. Permanent
   vBIOS flashing and firmware-lock bypasses are outside this repository's
   verified configuration.
@@ -64,7 +74,8 @@ configs/
 ├── bin/
 │   ├── aero-turbo
 │   ├── cpu-governor-switch
-│   └── nvidia-oc
+│   ├── nvidia-oc
+│   └── nvidia-oc-session
 ├── modules-load.d/aorus-laptop.conf
 ├── nvidia-oc.conf
 ├── systemd/

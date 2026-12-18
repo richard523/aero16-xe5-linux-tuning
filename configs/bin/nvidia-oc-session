@@ -1,0 +1,172 @@
+#!/bin/bash
+# Apply NVIDIA clock offsets through an existing user session display.
+# This avoids starting a second Xorg, whose initial probe can disturb niri.
+set -uo pipefail
+umask 077
+
+SESSION_UID=
+SESSION_USER=
+SESSION_HOME=
+DISPLAY_NAME=
+REQUESTED_DISPLAY=
+AUTH_ACTIVE=0
+EMPTY_XAUTH=
+
+die() { echo "nvidia-oc-session: $*" >&2; exit 1; }
+need_root() { [ "$EUID" -eq 0 ] || die "run this with sudo"; }
+
+active_users() {
+  local sid name class active uid home
+  for sid in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
+    class=$(loginctl show-session "$sid" -p Class --value 2>/dev/null)
+    active=$(loginctl show-session "$sid" -p Active --value 2>/dev/null)
+    [ "$class" = "user" ] && [ "$active" = "yes" ] || continue
+    name=$(loginctl show-session "$sid" -p Name --value 2>/dev/null)
+    [ -n "$name" ] || continue
+    uid=$(id -u "$name" 2>/dev/null) || continue
+    home=$(getent passwd "$name" 2>/dev/null | cut -d: -f6)
+    [ -n "$home" ] || continue
+    printf '%s:%s:%s\n' "$uid" "$name" "$home"
+  done
+}
+
+as_session_user() {
+  local uid=$1 user=$2 home=$3 disp=$4
+  shift 4
+  if [ "$EUID" -eq 0 ]; then
+    runuser -u "$user" -- env -u LD_LIBRARY_PATH \
+      HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
+      DISPLAY="$disp" XAUTHORITY="$home/.Xauthority" "$@"
+  else
+    [ "$(id -u)" = "$uid" ] || return 126
+    env -u LD_LIBRARY_PATH HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
+      DISPLAY="$disp" XAUTHORITY="$home/.Xauthority" "$@"
+  fi
+}
+
+find_display() {
+  local uid user home socket disp owner
+  while IFS=: read -r uid user home; do
+    [ -n "$uid" ] || continue
+    for socket in /tmp/.X11-unix/X[0-9]*; do
+      [ -S "$socket" ] || continue
+      disp=":${socket##*X}"
+      [ -z "$REQUESTED_DISPLAY" ] || [ "$disp" = "$REQUESTED_DISPLAY" ] || continue
+      owner=$(stat -c %U "$socket" 2>/dev/null || true)
+      [ "$owner" = "$user" ] || continue
+      if as_session_user "$uid" "$user" "$home" "$disp" \
+        nvidia-settings -c "$disp" -q gpus 2>/dev/null | grep -q NVIDIA; then
+        SESSION_UID=$uid
+        SESSION_USER=$user
+        SESSION_HOME=$home
+        DISPLAY_NAME=$disp
+        return 0
+      fi
+    done
+  done < <(active_users)
+  return 1
+}
+
+cleanup() {
+  if [ "$AUTH_ACTIVE" -eq 1 ]; then
+    as_session_user "$SESSION_UID" "$SESSION_USER" "$SESSION_HOME" "$DISPLAY_NAME" \
+      xhost -SI:localuser:root >/dev/null 2>&1 || true
+    AUTH_ACTIVE=0
+  fi
+  [ -z "$EMPTY_XAUTH" ] || rm -f -- "$EMPTY_XAUTH"
+  EMPTY_XAUTH=
+  return 0
+}
+
+attribute_value() {
+  local uid=$1 user=$2 home=$3 disp=$4 attribute=$5
+  as_session_user "$uid" "$user" "$home" "$disp" \
+    nvidia-settings -c "$disp" -q "$attribute" 2>/dev/null |
+      awk -F': ' '/Attribute/{sub(/\.$/, "", $2); print $2; exit}'
+}
+
+show_status() {
+  find_display || die "no NVIDIA-capable user session display found"
+  local core mem
+  core=$(attribute_value "$SESSION_UID" "$SESSION_USER" "$SESSION_HOME" \
+    "$DISPLAY_NAME" GPUGraphicsClockOffsetAllPerformanceLevels)
+  mem=$(attribute_value "$SESSION_UID" "$SESSION_USER" "$SESSION_HOME" \
+    "$DISPLAY_NAME" GPUMemoryTransferRateOffsetAllPerformanceLevels)
+  echo "control display $DISPLAY_NAME: existing session (user $SESSION_USER)"
+  echo "  core offset   ${core:-unknown} MHz"
+  echo "  memory offset ${mem:-unknown} MHz"
+  nvidia-smi --query-gpu=clocks.sm,clocks.max.sm,power.draw,power.default_limit,power.max_limit,temperature.gpu \
+    --format=csv,noheader,nounits 2>/dev/null |
+    awk -F', *' '{printf "  sm %s of %s MHz table | %s W of %s W default (%s W ceiling) | %s C\n", $1,$2,$3,$4,$5,$6}'
+}
+
+set_offsets() {
+  local core=$1 mem=$2 wait_seconds=$3
+  local deadline core_now mem_now
+  need_root
+  [[ "$core" =~ ^-?[0-9]+$ ]] || die "invalid core offset: $core"
+  [[ "$mem" =~ ^-?[0-9]+$ ]] || die "invalid memory offset: $mem"
+  [[ "$wait_seconds" =~ ^[0-9]+$ ]] || die "invalid wait: $wait_seconds"
+  [ "$core" -ge -1000 ] && [ "$core" -le 1000 ] || die "core offset outside -1000..1000"
+  [ "$mem" -ge -1000 ] && [ "$mem" -le 1000 ] || die "memory offset outside -1000..1000"
+
+  exec 9>/run/nvidia-oc-session.lock
+  flock -x 9
+  deadline=$((SECONDS + wait_seconds))
+  until find_display; do
+    if [ "$wait_seconds" -eq 0 ] || [ "$SECONDS" -ge "$deadline" ]; then
+      die "no NVIDIA-capable user session display found"
+    fi
+    sleep 1
+  done
+
+  EMPTY_XAUTH=$(mktemp /tmp/nvidia-oc-session-xauth.XXXXXX) || die "mktemp failed"
+  trap cleanup EXIT
+  as_session_user "$SESSION_UID" "$SESSION_USER" "$SESSION_HOME" "$DISPLAY_NAME" \
+    xhost +SI:localuser:root >/dev/null 2>&1 || die "could not authorize root on $DISPLAY_NAME"
+  AUTH_ACTIVE=1
+
+  env -u LD_LIBRARY_PATH HOME=/root DISPLAY="$DISPLAY_NAME" XAUTHORITY="$EMPTY_XAUTH" \
+    nvidia-settings -c "$DISPLAY_NAME" \
+    -a "GPUGraphicsClockOffsetAllPerformanceLevels=$core" \
+    -a "GPUMemoryTransferRateOffsetAllPerformanceLevels=$mem" >/dev/null 2>&1 \
+    || die "the driver refused the offset"
+
+  core_now=$(env -u LD_LIBRARY_PATH HOME=/root DISPLAY="$DISPLAY_NAME" XAUTHORITY="$EMPTY_XAUTH" \
+    nvidia-settings -c "$DISPLAY_NAME" -q GPUGraphicsClockOffsetAllPerformanceLevels 2>/dev/null |
+      awk -F': ' '/Attribute/{sub(/\.$/, "", $2); print $2; exit}')
+  mem_now=$(env -u LD_LIBRARY_PATH HOME=/root DISPLAY="$DISPLAY_NAME" XAUTHORITY="$EMPTY_XAUTH" \
+    nvidia-settings -c "$DISPLAY_NAME" -q GPUMemoryTransferRateOffsetAllPerformanceLevels 2>/dev/null |
+      awk -F': ' '/Attribute/{sub(/\.$/, "", $2); print $2; exit}')
+  [ "$core_now" = "$core" ] && [ "$mem_now" = "$mem" ] || \
+    die "readback mismatch (core=$core_now memory=$mem_now)"
+
+  echo "nvidia-oc-session: display $DISPLAY_NAME core offset $core MHz, memory $mem MHz"
+  cleanup
+  trap - EXIT
+}
+
+cmd=${1:-status}
+[ "$#" -gt 0 ] && shift
+core=${GPU_OC_CORE:-0}
+mem=${GPU_OC_MEM:-0}
+wait_seconds=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --core) core=${2:-}; shift 2 ;;
+    --mem) mem=${2:-}; shift 2 ;;
+    --wait) wait_seconds=${2:-}; shift 2 ;;
+    --display)
+      REQUESTED_DISPLAY=${2:-}
+      [[ "$REQUESTED_DISPLAY" =~ ^:[0-9]+$ ]] || die "invalid display: $REQUESTED_DISPLAY"
+      shift 2
+      ;;
+    *) die "unknown option $1" ;;
+  esac
+done
+
+case "$cmd" in
+  set) set_offsets "$core" "$mem" "$wait_seconds" ;;
+  status) show_status ;;
+  *) die "usage: nvidia-oc-session {set [--core N] [--mem N] [--wait SEC] [--display :N]|status [--display :N]}" ;;
+esac
