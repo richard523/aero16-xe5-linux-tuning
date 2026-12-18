@@ -55,10 +55,13 @@ cleanup; the empty Xauthority file is created securely at runtime rather than
 stored at the fixed path shown above.
 
 `nvidia-oc.service` is now a `Type=oneshot` unit with `RemainAfterExit=yes`.
-Its `ExecStart` runs `nvidia-oc-session set --wait 120`; its `ExecStop` writes
-zero offsets. It never starts Xorg. `aero-turbo.service` no longer has
+Its `ExecStart` runs `nvidia-oc-session set --wait 120 --ac-only`; its `ExecStop`
+writes zero offsets. It never starts Xorg. `aero-turbo.service` no longer has
 `After=`/`Wants=` on `nvidia-oc.service`, so CPU and fan Turbo do not wait for
-GPU/display initialization. The GPU offset remains a separate boot baseline.
+GPU/display initialization. On AC the GPU offset is a separate boot baseline.
+On battery, the AC-only boot request is skipped and `aero-turbo-power.service`
+stops both units on unplug, then restarts enabled units on AC return. Nonzero
+manual GPU requests are refused on battery unless `--battery` is explicit.
 
 The old `/etc/X11/nvidia-oc.conf` and `nvidia-oc --headless` path are retained
 only as an explicit legacy fallback. They are not used by the redesigned
@@ -79,9 +82,17 @@ new niri `Page flip`, `pausing session`, or DRM permission errors appeared, no
 | `sudo nvidia-oc on --core 150 --mem 0` | service active again; maximum SM 1785 MHz |
 | `sudo nvidia-oc set --core 150 --mem 0` | session helper applied and read back both offsets |
 | Restart active `nvidia-oc.service` | offset restored; no session disruption |
-| Exact manual `sudo aero-turbo off` | fan/power policy restored, EC boost 0, boot Turbo disabled; GPU baseline deliberately stayed at 1785 MHz |
+| Exact manual `sudo aero-turbo off` on AC | fan/power policy restored, EC boost 0, boot Turbo disabled; the independent GPU baseline deliberately stayed at 1785 MHz |
 | Manual `sudo aero-turbo on` | fans full, PL1/PL2 80/115 W, performance governor/EPP, EC boost 2, GPU 1785 MHz |
-| Final state | both units active and enabled; temporary root X authorization absent |
+| Simulated unplug through `aero-turbo-power` | both units inactive but still enabled; fan daemon active, EC boost 0, GPU table 1635 MHz |
+| Simulated AC return | enabled units restarted; GPU 1785 MHz, EC boost 2, PL1/PL2 80/115 W, fan duty 229 |
+| Manual `--battery` override | Turbo and GPU offset applied on mocked battery; a battery event left them unchanged; AC removed the override |
+| Manual battery-off | override removed, GPU table 1635 MHz, and both boot units disabled; normal AC state restored afterward |
+| Final state | both units active and enabled on AC; temporary root X authorization absent |
+
+The AC-transition tests used mocked AC input with real systemd stop/restart
+jobs, not a physical unplug/replug. Battery startup refusal and the manual
+override were tested separately with the same bounded input override.
 
 The final Turbo readback also showed both RAPL domains at PL1 80 W / PL2 115 W,
 `no_turbo=0`, `max_perf_pct=100`, fan mode 5 with duty 229, and `gpu_boost=2`.
@@ -104,8 +115,10 @@ login rather than re-enabling the headless unit.
 
 - `/usr/local/bin/nvidia-oc-session` — session display discovery and safe root write.
 - `/usr/local/bin/nvidia-oc` — compatibility wrapper; normal commands use the helper.
-- `/usr/local/bin/aero-turbo` — CPU/fan Turbo plus manual session-based GPU offset.
-- `/etc/systemd/system/nvidia-oc.service` — independent oneshot boot baseline.
+- `/usr/local/bin/aero-turbo` — CPU/fan Turbo plus manual session-based GPU offset and battery override.
+- `/usr/local/bin/aero-turbo-power` and `/etc/systemd/system/aero-turbo-power.service` — automatic AC/battery transitions.
+- `/etc/udev/rules.d/99-z-aero-turbo-power.rules` — Mains event trigger.
+- `/etc/systemd/system/nvidia-oc.service` — independent AC-only oneshot boot baseline.
 - `/etc/systemd/system/aero-turbo.service` — CPU/fan Turbo without a GPU-service dependency.
 - `/etc/nvidia-oc.conf` — `GPU_OC_CORE=150`, `GPU_OC_MEM=0` on the source machine.
 - `/etc/X11/nvidia-oc.conf` — legacy explicit-headless fallback only.

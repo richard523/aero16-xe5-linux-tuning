@@ -4,6 +4,7 @@ Documentation=https://github.com/richard523/aero16-xe5-linux-tuning
 # cpu-performance.service owns PL/governor and aorusctld owns the fans. Turbo
 # takes the fans over deliberately. nvidia-oc.service applies the GPU offset
 # independently through the session display; do not order Turbo behind its wait.
+# aero-turbo-power.service stops both units on battery and restarts enabled units on AC.
 After=graphical.target cpu-performance.service aorusctld.service
 Wants=cpu-performance.service
 ConditionPathExists=/dev/nvidia0

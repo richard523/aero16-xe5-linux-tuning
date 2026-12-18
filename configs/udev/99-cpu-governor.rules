@@ -1,0 +1,2 @@
+# Switch CPU governor on AC adapter change
+SUBSYSTEM=="power_supply", ATTR{type}=="Mains", RUN+="/usr/local/bin/cpu-governor-switch"

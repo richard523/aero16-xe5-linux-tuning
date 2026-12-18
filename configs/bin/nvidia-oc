@@ -12,9 +12,10 @@
 # for experts who explicitly accept that risk. Review the PCI BusID, display
 # number, and Xorg flags before reuse; the redesigned service never uses them.
 #
-#   sudo nvidia-oc on [--core N] [--mem N] [--headless]   default +150 core, +0 memory
+#   sudo nvidia-oc on [--core N] [--mem N] [--headless] [--battery]
 #   sudo nvidia-oc off                       offsets to 0, boot service stopped
-#   sudo nvidia-oc set [--core N] [--mem N] [--headless]  apply without changing service state
+#   sudo nvidia-oc set [--core N] [--mem N] [--headless] [--battery]
+#   Nonzero offsets are refused on battery unless --battery is explicit.
 #   nvidia-oc status
 #
 # Verified 2026-12-18: core +200 moved the SM clock 1635 -> 1830 MHz on a
@@ -24,6 +25,17 @@
 # +500) and is off by default.
 
 set -uo pipefail
+AC_FILE=${AERO_TURBO_AC_FILE:-/sys/class/power_supply/ADP1/online}
+ac_online() { [ "$(cat "$AC_FILE" 2>/dev/null || echo 0)" = "1" ]; }
+battery_check() {
+  local core=$1 mem=$2 allow=$3 nonzero=0
+  [[ "$core" =~ ^-?[0-9]+$ ]] && [ "$core" -ne 0 ] && nonzero=1
+  [[ "$mem" =~ ^-?[0-9]+$ ]] && [ "$mem" -ne 0 ] && nonzero=1
+  if [ "$nonzero" -eq 1 ] && ! ac_online && [ "$allow" != "1" ]; then
+    echo "nvidia-oc: on battery; use --battery to override" >&2
+    return 1
+  fi
+}
 DISP=:2
 CONF=/etc/X11/nvidia-oc.conf
 NS="nvidia-settings -c $DISP"
@@ -47,25 +59,27 @@ start_server() {
 
 do_on() {
   need_root
-  local core=150 mem=0 headless=0
+  local core=150 mem=0 headless=0 allow_battery=${GPU_OC_ALLOW_BATTERY:-0}
   while [ $# -gt 0 ]; do
     case "$1" in
       --core) core="${2:-150}"; shift ;;
       --mem)  mem="${2:-0}"; shift ;;
       --headless) headless=1 ;;
+      --battery) allow_battery=1 ;;
       *) echo "nvidia-oc: unknown option $1" >&2; exit 2 ;;
     esac
     shift
   done
+  battery_check "$core" "$mem" "$allow_battery" || return 1
   if [ "$headless" -eq 0 ] && [ -x /usr/local/bin/nvidia-oc-session ]; then
-    /usr/local/bin/nvidia-oc-session set --core "$core" --mem "$mem" --wait 0 || return $?
+    GPU_OC_ALLOW_BATTERY="$allow_battery" /usr/local/bin/nvidia-oc-session set --core "$core" --mem "$mem" --wait 0 || return $?
     # `off` stops the oneshot; bring it back so its enabled/active state and
     # ExecStop continue to describe the offset just applied. The service reads
     # its own defaults first, so reapply an explicit manual override afterward.
     if systemctl cat nvidia-oc.service >/dev/null 2>&1 &&
        ! systemctl is-active --quiet nvidia-oc.service 2>/dev/null; then
       systemctl start nvidia-oc.service >/dev/null 2>&1 || return 1
-      /usr/local/bin/nvidia-oc-session set --core "$core" --mem "$mem" --wait 0 || return $?
+      GPU_OC_ALLOW_BATTERY="$allow_battery" /usr/local/bin/nvidia-oc-session set --core "$core" --mem "$mem" --wait 0 || return $?
     fi
     return 0
   fi
@@ -124,18 +138,20 @@ do_status() {
 # existing session display; --headless is the explicit old-Xorg fallback.
 do_set() {
   need_root
-  local core=0 mem=0 headless=0
+  local core=0 mem=0 headless=0 allow_battery=${GPU_OC_ALLOW_BATTERY:-0}
   while [ $# -gt 0 ]; do
     case "$1" in
       --core) core="${2:-0}"; shift ;;
       --mem)  mem="${2:-0}"; shift ;;
       --headless) headless=1 ;;
+      --battery) allow_battery=1 ;;
       *) echo "nvidia-oc: unknown option $1" >&2; exit 2 ;;
     esac
     shift
   done
+  battery_check "$core" "$mem" "$allow_battery" || return 1
   if [ "$headless" -eq 0 ] && [ -x /usr/local/bin/nvidia-oc-session ]; then
-    /usr/local/bin/nvidia-oc-session set --core "$core" --mem "$mem" --wait 0
+    GPU_OC_ALLOW_BATTERY="$allow_battery" /usr/local/bin/nvidia-oc-session set --core "$core" --mem "$mem" --wait 0
     return $?
   fi
   server_up || { echo "nvidia-oc: no control server on $DISP" >&2; exit 1; }
@@ -162,5 +178,5 @@ case "${1:-status}" in
     fi ;;
   set)    shift; do_set "$@" ;;
   status) do_status ;;
-  *)      echo "usage: nvidia-oc {on [--core N] [--mem N] [--headless]|off|set [--core N] [--mem N] [--headless]|status}" >&2; exit 2 ;;
+  *)      echo "usage: nvidia-oc {on [--core N] [--mem N] [--headless] [--battery]|off|set [--core N] [--mem N] [--headless] [--battery]|status}" >&2; exit 2 ;;
 esac

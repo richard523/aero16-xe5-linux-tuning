@@ -70,6 +70,12 @@ useful CPU clock increase on this machine. The limiting factor is temperature,
 and the firmware also locks the turbo-ratio tables. No CPU increase was
 persisted.
 
+The first measurements also established that this was not a new CPU turbo
+capability: `no_turbo=0`, `max_perf_pct=100`, `hwp_dynamic_boost=1`, and
+performance governor/EPP were already set before this work, with the stock
+80/115 W policy already in place. Intel Turbo Boost was therefore already
+enabled; `aero-turbo` did not discover a hidden CPU overclock.
+
 Measurements and probes:
 
 - The original state was restored and re-verified after every test: MSR `0x610`
@@ -158,7 +164,10 @@ aero-turbo status       # what is set now, and what this firmware refuses
 ```
 
 `on` refuses to run on battery (GCC does not do Turbo on battery either, and the
-battery policy caps the CPU at 35 W); `--battery` overrides.
+battery policy caps the CPU at 35 W). `--battery` is an explicit manual override
+for both CPU/fan Turbo and the GPU offset; it remains active until `off` or AC
+returns. The old argument check was corrected so the override is actually
+honored.
 
 Verified live: `on` -> `fan_mode=5`, duty `229`, **6160 / 6108 RPM**,
 `gpu_boost=2`, governor `performance`, both RAPL domains `80000000` /
@@ -187,7 +196,33 @@ a display wait from delaying CPU/fan Turbo and keeps the retired headless Xorg
 out of boot. `ExecStart` carries a leading `-` because booting on battery must
 not leave a failed unit - `aero-turbo` refuses there on purpose.
 
-Running state after enabling (the intended boot state; see the reboot caveat below):
+## Automatic AC/battery policy
+
+`99-z-aero-turbo-power.rules` starts `aero-turbo-power.service` after the normal
+CPU governor rule on Mains power events. On unplug, the handler stops
+`aero-turbo.service` and `nvidia-oc.service` **without disabling them**. The
+former restores the existing fan/CPU policy and sets EC boost to 0; the latter
+writes zero GPU offsets. On AC return, the handler restarts only units that are
+still enabled, restoring both Turbo and the GPU offset. Manually disabled units
+stay off.
+
+The handler records the last power state in `/run/aero-turbo/power-state` and
+avoids repeated AC restarts. A manual `--battery` override is recorded in
+`/run/aero-turbo/battery-override`; battery events leave that override alone,
+and AC return removes it. At boot on battery, `aero-turbo on` refuses the CPU/fan
+preset and `nvidia-oc.service` uses `--ac-only` to skip the GPU offset. A later
+AC event restarts the enabled units. The power service is event-triggered, not a
+polling daemon.
+
+Verified with mocked AC input and real systemd jobs: unplug left both units
+inactive but enabled, restored the fan daemon, set EC boost to 0, and cleared
+the GPU table to 1635 MHz. AC return restored active units, 1785 MHz, EC boost
+2, PL1/PL2 80/115 W, and fan duty 229. The manual override survived a battery
+event and was removed on AC; manual battery-off cleared the GPU and disabled
+both units. The same niri process and login session remained active throughout,
+with no Xorg process or new DRM errors.
+
+Running state after enabling on AC (the intended AC boot state; see the reboot caveat below):
 
 ```
 aero-turbo.service   active / enabled      nvidia-oc.service  active / enabled
@@ -201,9 +236,11 @@ maximum SM clock at 1785 MHz **with the previous headless GPU unit**. It
 predates the session-display redesign and is not a reboot test of the current
 units.
 
-Undo: `sudo aero-turbo off` also disables the boot unit (so the next login does
-not silently return to Turbo); `sudo systemctl disable --now aero-turbo.service`
-leaves the current session alone.
+Undo: automatic battery stops do not disable either unit. Manual
+`sudo aero-turbo off` disables `aero-turbo.service`; on battery it also clears
+and disables `nvidia-oc.service`, so AC will not silently restore a manually
+disabled setup. On AC, the independent GPU baseline is left alone; use
+`sudo nvidia-oc off` or disable `nvidia-oc.service` to remove it.
 
 Three more bugs this round, all from testing rather than reading:
 - the guard used `systemctl is-unit-active`, **which is not a command**
@@ -235,7 +272,8 @@ process and login session, produced no new DRM/page-flip errors, and left no
 Xorg process or root xhost entry. Off returned the GPU table to 1635 MHz; on
 restored +150 MHz/1785 MHz. Final readback was PL1/PL2 80/115 W on both RAPL
 domains, performance governor/EPP, fan duty 229, EC `gpu_boost=2`, and both
-units active/enabled. `aero-turbo off` leaves the separate GPU baseline intact.
+units active/enabled. On AC, manual `aero-turbo off` leaves the separate GPU
+baseline intact; the automatic battery policy clears and restores it as described above.
 
 A real reboot has not been performed since this redesign. The session helper
 waits up to 120 seconds for an active user-owned NVIDIA display; without a
@@ -260,7 +298,9 @@ for details.
 
 ## Files
 
-- `/usr/local/bin/aero-turbo` (`on` / `off` / `status`)
+- `/usr/local/bin/aero-turbo` (`on [--battery]` / `off` / `status`)
+- `/usr/local/bin/aero-turbo-power` and `/etc/systemd/system/aero-turbo-power.service` (automatic AC/battery policy)
+- `/etc/udev/rules.d/99-z-aero-turbo-power.rules` (Mains event trigger)
 - `/usr/local/bin/nvidia-oc-session` (current session-display GPU helper)
 - `/usr/local/bin/nvidia-oc` (compatibility wrapper)
 - `/etc/systemd/system/aero-turbo.service` and `nvidia-oc.service` (independent boot units)

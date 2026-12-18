@@ -1,0 +1,56 @@
+#!/bin/bash
+# Apply the full Turbo and GPU-offset policy on AC adapter transitions.
+# Invoked by 99-z-aero-turbo-power.rules through aero-turbo-power.service.
+set -uo pipefail
+umask 077
+
+AC_FILE=${AERO_TURBO_AC_FILE:-/sys/class/power_supply/ADP1/online}
+STATE_DIR=${AERO_TURBO_STATE_DIR:-/run/aero-turbo}
+STATE_FILE=$STATE_DIR/power-state
+OVERRIDE_FILE=$STATE_DIR/battery-override
+SYSTEMCTL=${AERO_TURBO_SYSTEMCTL:-systemctl}
+
+need_root() { [ "$EUID" -eq 0 ] || { echo "aero-turbo-power: run this with sudo" >&2; exit 1; }; }
+need_root
+mkdir -p "$STATE_DIR"
+exec 9>"$STATE_DIR/lock"
+flock -x 9
+
+online=$(cat "$AC_FILE" 2>/dev/null || echo 0)
+[ "$online" = "1" ] || online=0
+last=$(cat "$STATE_FILE" 2>/dev/null || true)
+
+if [ "$online" = "0" ]; then
+  printf '0\n' > "$STATE_FILE"
+  if [ -e "$OVERRIDE_FILE" ]; then
+    echo "aero-turbo-power: battery override active; leaving Turbo and GPU offset unchanged"
+    exit 0
+  fi
+  echo "aero-turbo-power: battery detected; stopping Turbo and GPU offset"
+  # Stop, do not disable: enabled units are the record that AC should restore them.
+  "$SYSTEMCTL" --no-block stop aero-turbo.service || \
+    echo "aero-turbo-power: warning - could not queue aero-turbo.service stop" >&2
+  "$SYSTEMCTL" --no-block stop nvidia-oc.service || \
+    echo "aero-turbo-power: warning - could not queue nvidia-oc.service stop" >&2
+  exit 0
+fi
+
+# An explicit battery override ends when AC returns. Restart, rather than start,
+# because a battery boot can leave a oneshot active after skipping its request.
+rm -f "$OVERRIDE_FILE"
+if [ "$last" = "1" ]; then
+  echo "aero-turbo-power: AC already active; no restart needed"
+  exit 0
+fi
+
+echo "aero-turbo-power: AC detected; restoring enabled Turbo services"
+if "$SYSTEMCTL" is-enabled --quiet aero-turbo.service 2>/dev/null; then
+  "$SYSTEMCTL" --no-block restart aero-turbo.service || \
+    echo "aero-turbo-power: warning - could not queue aero-turbo.service restart" >&2
+fi
+if "$SYSTEMCTL" is-enabled --quiet nvidia-oc.service 2>/dev/null; then
+  "$SYSTEMCTL" --no-block restart nvidia-oc.service || \
+    echo "aero-turbo-power: warning - could not queue nvidia-oc.service restart" >&2
+fi
+printf '1\n' > "$STATE_FILE"
+exit 0

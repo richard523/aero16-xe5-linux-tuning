@@ -3,6 +3,8 @@ Description=NVIDIA dGPU clock offset through the active session display
 Documentation=https://github.com/richard523/aero16-xe5-linux-tuning
 # Start after the graphical target, then wait for a user-owned NVIDIA display.
 # The helper never starts Xorg, so this wait cannot probe or pause the compositor.
+# --ac-only suppresses the configured offset on a battery boot; the AC-event
+# handler restarts this unit when power returns and stops it on unplug.
 After=graphical.target systemd-modules-load.service
 ConditionPathExists=/dev/nvidia0
 
@@ -10,7 +12,7 @@ ConditionPathExists=/dev/nvidia0
 Type=oneshot
 RemainAfterExit=yes
 EnvironmentFile=-/etc/nvidia-oc.conf
-ExecStart=/usr/local/bin/nvidia-oc-session set --wait 120
+ExecStart=/usr/local/bin/nvidia-oc-session set --wait 120 --ac-only
 ExecStop=-/usr/local/bin/nvidia-oc-session set --core 0 --mem 0 --wait 0
 TimeoutStartSec=130
 TimeoutStopSec=15

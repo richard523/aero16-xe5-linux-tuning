@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply Turbo and GPU offset policy on AC power changes
+Documentation=https://github.com/richard523/aero16-xe5-linux-tuning
+After=graphical.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/aero-turbo-power
+TimeoutStartSec=20

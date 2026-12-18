@@ -1,6 +1,8 @@
 #!/bin/bash
 # Apply NVIDIA clock offsets through an existing user session display.
 # This avoids starting a second Xorg, whose initial probe can disturb niri.
+# Nonzero offsets are refused on battery unless --battery is explicit; --ac-only
+# skips the request on battery for the boot service. Zero-offset cleanup is allowed.
 set -uo pipefail
 umask 077
 
@@ -11,9 +13,13 @@ DISPLAY_NAME=
 REQUESTED_DISPLAY=
 AUTH_ACTIVE=0
 EMPTY_XAUTH=
+AC_FILE=${AERO_TURBO_AC_FILE:-/sys/class/power_supply/ADP1/online}
+ALLOW_BATTERY=${GPU_OC_ALLOW_BATTERY:-0}
+AC_ONLY=0
 
 die() { echo "nvidia-oc-session: $*" >&2; exit 1; }
 need_root() { [ "$EUID" -eq 0 ] || die "run this with sudo"; }
+ac_online() { [ "$(cat "$AC_FILE" 2>/dev/null || echo 0)" = "1" ]; }
 
 active_users() {
   local sid name class active uid home
@@ -110,6 +116,18 @@ set_offsets() {
   [ "$core" -ge -1000 ] && [ "$core" -le 1000 ] || die "core offset outside -1000..1000"
   [ "$mem" -ge -1000 ] && [ "$mem" -le 1000 ] || die "memory offset outside -1000..1000"
 
+  if ! ac_online; then
+    # Boot uses --ac-only so a battery boot never applies the configured
+    # offset. The AC-event handler clears an already-active offset on unplug.
+    if [ "$AC_ONLY" -eq 1 ]; then
+      echo "nvidia-oc-session: on battery; AC-only offset request not applied"
+      return 0
+    fi
+    if [ "$ALLOW_BATTERY" != "1" ] && { [ "$core" -ne 0 ] || [ "$mem" -ne 0 ]; }; then
+      die "on battery; use --battery to override"
+    fi
+  fi
+
   exec 9>/run/nvidia-oc-session.lock
   flock -x 9
   deadline=$((SECONDS + wait_seconds))
@@ -156,6 +174,8 @@ while [ "$#" -gt 0 ]; do
     --core) core=${2:-}; shift 2 ;;
     --mem) mem=${2:-}; shift 2 ;;
     --wait) wait_seconds=${2:-}; shift 2 ;;
+    --battery) ALLOW_BATTERY=1; shift ;;
+    --ac-only) AC_ONLY=1; shift ;;
     --display)
       REQUESTED_DISPLAY=${2:-}
       [[ "$REQUESTED_DISPLAY" =~ ^:[0-9]+$ ]] || die "invalid display: $REQUESTED_DISPLAY"
@@ -168,5 +188,5 @@ done
 case "$cmd" in
   set) set_offsets "$core" "$mem" "$wait_seconds" ;;
   status) show_status ;;
-  *) die "usage: nvidia-oc-session {set [--core N] [--mem N] [--wait SEC] [--display :N]|status [--display :N]}" ;;
+  *) die "usage: nvidia-oc-session {set [--core N] [--mem N] [--wait SEC] [--display :N] [--battery|--ac-only]|status [--display :N]}" ;;
 esac

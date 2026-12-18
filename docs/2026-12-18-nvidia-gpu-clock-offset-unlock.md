@@ -65,10 +65,12 @@ both offsets, then revokes root's authorization. It uses `flock` to serialize
 writers and never starts Xorg.
 
 `nvidia-oc.service` is now an oneshot which runs that helper with a 120-second
-wait for a display. `aero-turbo.service` is deliberately independent of it, so
-CPU/fan Turbo cannot be delayed by GPU/display initialization. The old headless
-Xorg configuration is only an explicit `--headless`/`AERO_ALLOW_HEADLESS=1`
-fallback. See the [session-display fix note](2026-12-18-nvidia-oc-session-display-fix.md)
+wait for a display and `--ac-only`. A battery boot skips the offset; the
+`aero-turbo-power.service` AC-event handler stops both Turbo units on unplug and
+restarts enabled units on AC return. `aero-turbo.service` is deliberately
+independent of the GPU unit, so CPU/fan Turbo cannot be delayed by GPU/display
+initialization. The old headless Xorg configuration is only an explicit
+`--headless`/`AERO_ALLOW_HEADLESS=1` fallback. See the [session-display fix note](2026-12-18-nvidia-oc-session-display-fix.md)
 for the tested commands and the no-login boot limitation.
 
 ## Original headless implementation (historical; superseded)
@@ -112,17 +114,22 @@ Wired into Turbo so one command still does everything:
 ```sh
 sudo aero-turbo on     # fans 100%, PL 80/115, perf governor/EPP, EC boost 2,
                        # GPU +150 MHz -> max SM 1785 MHz
-sudo aero-turbo off    # fans/power/boost back; leaves the separate boot GPU baseline intact
+sudo aero-turbo off    # AC: leaves GPU baseline; battery: clears GPU and disables both units
 ```
 
 Override the offset for a manual Turbo call with `sudo GPU_OC_MHZ=200 aero-turbo on`.
 The boot value is owned by `/etc/nvidia-oc.conf`, not by that one-shot override.
+On battery, nonzero requests are refused unless `sudo aero-turbo on --battery`
+or `sudo nvidia-oc on --battery` is explicit. Automatic AC events otherwise
+clear the offset on unplug and restore it on AC return.
 
 The original headless version was verified end to end. The current session
 version was also tested through service restarts and manual `nvidia-oc`
-`off`/`on`/`set`: off returned the table to 1635 MHz, on restored 1785 MHz, and
-`aero-turbo off` deliberately left the baseline at 1785 MHz. Both paths kept
-the same niri session and left no Xorg process or root xhost authorization. See
+`off`/`on`/`set`: off returned the table to 1635 MHz and on restored 1785 MHz.
+On AC, manual `aero-turbo off` deliberately left the baseline at 1785 MHz.
+Simulated battery unplug cleared it to 1635 MHz and AC return restored 1785 MHz.
+These paths kept the same niri session and left no Xorg process or root xhost
+authorization. See
 the [verification table](2026-12-18-nvidia-oc-session-display-fix.md#verification-performed).
 
 ## Honest limits and risks
@@ -135,19 +142,23 @@ the [verification table](2026-12-18-nvidia-oc-session-display-fix.md#verificatio
   the clock actually reached varies with the workload and I have not shown a
   long-run stable configuration. This GPU has an Xid-109 CTX-SWITCH-TIMEOUT
   history on this box; treat any offset as an experiment, not a default.
-- **Persistence: baseline, now session-based.** `nvidia-oc.service` (enabled,
+- **Persistence: AC baseline, now session-based.** `nvidia-oc.service` (enabled,
   `WantedBy=graphical.target`) is a oneshot which applies `/etc/nvidia-oc.conf`
-  (`GPU_OC_CORE=150` on the source machine) through `nvidia-oc-session`;
-  `ExecStop` writes zero. It waits up to 120 seconds for an active user-owned
-  NVIDIA display and never starts Xorg. Service restart and manual
-  clear/restore tests passed; a real reboot after this redesign has not yet
-  been performed. The earlier reboot verified the previous headless unit, not
-  this replacement. To change or drop the offset, edit `/etc/nvidia-oc.conf`
-  or use `sudo nvidia-oc off` for this session.
+  (`GPU_OC_CORE=150` on the source machine) through
+  `nvidia-oc-session --ac-only`; `ExecStop` writes zero. It waits up to 120
+  seconds for an active user-owned NVIDIA display and never starts Xorg. A
+  battery boot skips the offset. The AC-event power handler stops both units on
+  unplug without disabling them and restarts enabled units on AC return.
+  Service restart, simulated power-transition, and manual clear/restore tests
+  passed; a real reboot after this redesign has not yet been performed. The
+  earlier reboot verified the previous headless unit, not this replacement. To
+  change or drop the offset, edit `/etc/nvidia-oc.conf` or use
+  `sudo nvidia-oc off` for this session.
 - **Turbo boot persistence is enabled on the source machine.**
   `aero-turbo.service` applies the CPU/fan preset independently of the GPU
-  service. The GPU offset remains a separate baseline; `aero-turbo off` leaves
-  that baseline alone, while `nvidia-oc off` clears it explicitly. See the
+  service. On AC, manual `aero-turbo off` leaves the GPU baseline alone.
+  Automatic battery stops preserve both units' enablement for AC restoration;
+  explicit manual battery-off clears the GPU and disables both units. See the
   [Turbo note](2026-12-18-gcc-turbo-equivalent-cpu-gpu-boost.md).
 - **The memory offset looks inverted.** `+500` on
   `GPUMemoryTransferRateOffsetAllPerformanceLevels` moved the reported memory

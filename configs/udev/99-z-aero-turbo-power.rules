@@ -1,0 +1,2 @@
+# Run after 99-cpu-governor.rules so the normal AC/battery CPU policy is set first.
+SUBSYSTEM=="power_supply", ATTR{type}=="Mains", RUN+="/bin/systemctl --no-block start aero-turbo-power.service"

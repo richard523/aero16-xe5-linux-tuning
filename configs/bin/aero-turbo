@@ -1,26 +1,32 @@
 #!/bin/bash
 # aero-turbo - the native equivalent of GCC's Turbo preset on the AERO 16 XE5.
 #
-#   sudo aero-turbo on      GCC Turbo: fans pinned full, CPU at its verified
-#                           stock policy, EC Dynamic Boost at max, GPU clocks unlocked
+#   sudo aero-turbo on [--battery]
+#                           GCC Turbo: fans pinned full, CPU at its enforced
+#                           ceiling, EC Dynamic Boost at max, GPU clocks unlocked
 #   sudo aero-turbo off     back to the machine's normal state (fan curve daemon,
 #                           AC/battery power policy, Dynamic Boost off)
 #   aero-turbo status       what is set right now, and what the hardware refuses
+#
+# AC unplug automatically stops Turbo and the GPU offset; AC restore restarts
+# enabled units. --battery is an explicit manual override until off or AC return.
 #
 # Reference snapshot for this chassis; review paths and settings before reuse.
 # Deliberately does NOT touch what this firmware will not give us:
 #   - GPU power limit: nvidia-smi -pl is refused by the stock vBIOS
 #   - CPU above the verified stock 80/115 W policy: higher RAPL values were
-#     writable in testing but did not raise clocks because of thermal throttling;
-#     the TCC target and turbo-ratio tables are firmware-locked. See
-#     docs/2026-12-18-gcc-turbo-equivalent-cpu-gpu-boost.md.
+#     writable but did not raise clocks because of thermal throttling; the TCC
+#     target and turbo-ratio tables are firmware-locked. Intel Turbo Boost and
+#     the governor-side maxima were already enabled before this work.
 
 set -uo pipefail
 
 RAPL_MSR=/sys/class/powercap/intel-rapl:0
 RAPL_MMIO=/sys/class/powercap/intel-rapl-mmio:0
 AORUS=/sys/devices/platform/aorus_laptop
-AC=/sys/class/power_supply/ADP1/online
+AC=${AERO_TURBO_AC_FILE:-/sys/class/power_supply/ADP1/online}
+STATE_DIR=${AERO_TURBO_STATE_DIR:-/run/aero-turbo}
+OVERRIDE_FILE=$STATE_DIR/battery-override
 PL1_W=80
 PL2_W=115
 
@@ -50,6 +56,7 @@ set_cpu_perf() {
 
 do_off() {
   need_root
+  rm -f "$OVERRIDE_FILE"
   # 1. undo whatever profile/knobs were changed. This has to happen BEFORE the
   #    daemon starts: `aorusctl reset` rewrites the fan mode, and aorusctld
   #    deliberately stands down and exits when someone else picks a fan mode,
@@ -61,9 +68,15 @@ do_off() {
   # 3. Dynamic Boost off, any clock lock released
   [ -w "$AORUS/gpu_boost" ] && echo 0 > "$AORUS/gpu_boost" 2>/dev/null || true
   nvidia-smi -rgc >/dev/null 2>&1 || true
-  # 4. the GPU clock offset is a BASELINE now, not part of Turbo: it is applied
-  #    at boot by nvidia-oc.service from /etc/nvidia-oc.conf and is deliberately
-  #    left alone here. Use `sudo nvidia-oc off` to remove it explicitly.
+  # 4. On AC, the independent GPU baseline is left alone. On battery, a manual
+  #    off also clears it. Automatic power events stop nvidia-oc.service
+  #    separately, so the unit's ExecStop avoids a duplicate GPU stop here.
+  if ! ac_online && [ "${AERO_TURBO_FROM_UNIT:-0}" != "1" ] && [ -x /usr/local/bin/nvidia-oc ]; then
+    /usr/local/bin/nvidia-oc off >/dev/null 2>&1 || true
+    # An explicit manual battery off is persistent; automatic unplug stops above
+    # do not take this branch and leave both units enabled for AC restoration.
+    systemctl disable nvidia-oc.service >/dev/null 2>&1 || true
+  fi
   # 5. last, hand the fans back to the temperature curve. `restart`, not `start`:
   #    `aorusctl reset` above rewrote the fan mode, which makes an already-running
   #    daemon stand down and exit, so `start` on a live unit would be a no-op and
@@ -89,11 +102,15 @@ do_off() {
 
 do_on() {
   need_root
+  local force_battery=0
+  [ "${1:-}" = "--battery" ] && force_battery=1
   [ -e "$AORUS/fan_mode" ] || die "aorus_laptop is not loaded - nothing to control"
-  if ! ac_online; then
+  if ! ac_online && [ "$force_battery" -eq 0 ]; then
     die "on battery. GCC does not run Turbo on battery either, and the battery policy caps the CPU at 35 W. Plug in, or force with: aero-turbo on --battery"
   fi
-  [ "${1:-}" = "--battery" ] && echo "aero-turbo: warning - forcing Turbo on battery"
+  if [ "$force_battery" -eq 1 ] && ! ac_online; then
+    echo "aero-turbo: warning - forcing Turbo and the GPU offset on battery"
+  fi
   # fans first: the daemon re-asserts its curve within ~2 s of anything else
   systemctl stop aorusctld 2>/dev/null || true
   aorusctl profile apply turbo >/dev/null 2>&1 || true
@@ -106,14 +123,19 @@ do_on() {
   # use the existing session display; the old headless Xorg is explicit fallback.
   if [ "${AERO_TURBO_FROM_UNIT:-0}" != "1" ]; then
     if [ -x /usr/local/bin/nvidia-oc-session ] && [ "${AERO_ALLOW_HEADLESS:-0}" != "1" ]; then
-      if /usr/local/bin/nvidia-oc-session set --core "${GPU_OC_MHZ:-150}" --mem 0 --wait 0; then
+      if GPU_OC_ALLOW_BATTERY="$force_battery" /usr/local/bin/nvidia-oc-session set --core "${GPU_OC_MHZ:-150}" --mem 0 --wait 0; then
         echo "aero-turbo: GPU clock offset +${GPU_OC_MHZ:-150} MHz (max SM $(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits) MHz)"
       else
         echo "aero-turbo: warning - GPU offset not applied; no session display (explicit fallback: AERO_ALLOW_HEADLESS=1)" >&2
       fi
     elif [ -x /usr/local/bin/nvidia-oc ]; then
-      /usr/local/bin/nvidia-oc on --headless --core "${GPU_OC_MHZ:-150}" >/dev/null 2>&1 &&       echo "aero-turbo: GPU clock offset +${GPU_OC_MHZ:-150} MHz (max SM $(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits) MHz)"
+      GPU_OC_ALLOW_BATTERY="$force_battery" /usr/local/bin/nvidia-oc on --headless --core "${GPU_OC_MHZ:-150}" >/dev/null 2>&1 &&       echo "aero-turbo: GPU clock offset +${GPU_OC_MHZ:-150} MHz (max SM $(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits) MHz)"
     fi
+  fi
+  if [ "$force_battery" -eq 1 ] && ! ac_online; then
+    mkdir -p "$STATE_DIR" && touch "$OVERRIDE_FILE" && chmod 600 "$OVERRIDE_FILE" || \
+      die "could not record the battery override"
+    echo "aero-turbo: battery override active until off or AC returns"
   fi
   echo "aero-turbo: on - fans 100%, PL1 ${PL1_W}W / PL2 ${PL2_W}W, performance governor/EPP, EC boost 2"
 }
@@ -121,6 +143,8 @@ do_on() {
 do_status() {
   local m
   echo "aero-turbo status"
+  if ac_online; then echo "Power source: AC"; else echo "Power source: battery"; fi
+  [ ! -e "$OVERRIDE_FILE" ] || echo "Battery override: active (manual Turbo and GPU offset allowed)"
   echo
   echo "CPU"
   printf '  governor %-12s epp %-20s turbo %s  max_perf %s%%\n' \
@@ -164,8 +188,8 @@ do_status() {
 }
 
 case "${1:-status}" in
-  on)     do_on "${2:-}" ;;
+  on)     shift; do_on "$@" ;;
   off)    do_off ;;
   status) do_status ;;
-  *)      echo "usage: aero-turbo {on|off|status}" >&2; exit 2 ;;
+  *)      echo "usage: aero-turbo {on [--battery]|off|status}" >&2; exit 2 ;;
 esac
