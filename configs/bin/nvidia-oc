@@ -1,0 +1,133 @@
+#!/bin/bash
+# nvidia-oc - raise the dGPU's clock ceiling on this AERO 16 XE5, on demand.
+#
+# Why this exists: nvidia-smi cannot set a power limit on this vBIOS
+# ("Changing power management limit is not supported"), and -lgc can only cap a
+# clock. The one NVIDIA knob that still moves is NV-CONTROL's clock offset, and
+# the driver only exposes it on an X server that owns the GPU with
+# `Option "Coolbits" "28"`, writable by root. So this starts a headless Xorg
+# (no scanout, UseDisplayDevice none) purely as a control channel, sets the
+# offset, and leaves the server up while the offset is in force. Without a
+# service, the offset dies with the server; nvidia-oc.service keeps it alive
+# at boot. Review the PCI BusID, display number, and Xorg flags before reuse.
+#
+#   sudo nvidia-oc on [--core N] [--mem N]   default +150 core, +0 memory
+#   sudo nvidia-oc off                       offsets to 0, control server stopped
+#   nvidia-oc status
+#
+# Verified 2026-12-18: core +200 moved the SM clock 1635 -> 1830 MHz on a
+# glmark2 load (~12%). NOT a power unlock: the 80 W TGP is unchanged, so this
+# buys clocks at the same power, and it is untested for long-run stability on a
+# GPU with an Xid-109 history. Memory offset looked inverted (6001 -> 5501 with
+# +500) and is off by default.
+
+set -uo pipefail
+DISP=:2
+CONF=/etc/X11/nvidia-oc.conf
+NS="nvidia-settings -c $DISP"
+CORE_CUR() { env -u LD_LIBRARY_PATH HOME=/root $NS -q GPUGraphicsClockOffsetAllPerformanceLevels 2>/dev/null | awk -F': ' '/Attribute/{sub(/\.$/,"",$2); print $2}'; }
+MEM_CUR()  { env -u LD_LIBRARY_PATH HOME=/root $NS -q GPUMemoryTransferRateOffsetAllPerformanceLevels 2>/dev/null | awk -F': ' '/Attribute/{sub(/\.$/,"",$2); print $2}'; }
+# nvidia-settings exits 0 even when it cannot open the display, so the server
+# has to be detected by its process, not by its exit status.
+server_up() { pgrep -f "Xorg $DISP -config $CONF" >/dev/null 2>&1; }
+
+need_root() { [ "$EUID" -eq 0 ] || { echo "nvidia-oc: run this with sudo" >&2; exit 1; }; }
+
+start_server() {
+  server_up && return 0
+  [ -e "$CONF" ] || { echo "nvidia-oc: missing $CONF" >&2; return 1; }
+  nohup Xorg "$DISP" -config "$CONF" -noreset -nolisten tcp -ac >/var/log/nvidia-oc-xorg.log 2>&1 &
+  local i
+  for i in $(seq 1 20); do sleep 0.5; server_up && return 0; done
+  echo "nvidia-oc: control server did not come up, see /var/log/nvidia-oc-xorg.log" >&2
+  return 1
+}
+
+do_on() {
+  need_root
+  local core=150 mem=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --core) core="${2:-150}"; shift ;;
+      --mem)  mem="${2:-0}"; shift ;;
+      *) echo "nvidia-oc: unknown option $1" >&2; exit 2 ;;
+    esac
+    shift
+  done
+  # The systemd unit, when installed, is the single owner of the control server:
+  # start it rather than backgrounding a second Xorg on the same display.
+  if systemctl cat nvidia-oc.service >/dev/null 2>&1; then
+    systemctl is-active --quiet nvidia-oc.service || systemctl start nvidia-oc.service >/dev/null 2>&1
+    local i
+    for i in $(seq 1 20); do server_up && break; sleep 0.5; done
+    server_up || { echo "nvidia-oc: nvidia-oc.service did not bring its server up" >&2; exit 1; }
+  else
+    start_server || exit 1
+  fi
+  env -u LD_LIBRARY_PATH HOME=/root $NS -a "GPUGraphicsClockOffsetAllPerformanceLevels=$core" \
+                                          -a "GPUMemoryTransferRateOffsetAllPerformanceLevels=$mem" >/dev/null 2>&1
+  if [ "$(CORE_CUR)" != "$core" ]; then
+    echo "nvidia-oc: the driver refused the offset (Coolbits/root?)" >&2; exit 1
+  fi
+  echo "nvidia-oc: core offset +${core} MHz, memory +${mem} (control server on $DISP)"
+  echo "  ceiling now: $(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits) MHz table, clock reaches higher under load"
+}
+
+do_off() {
+  need_root
+  if server_up; then
+    env -u LD_LIBRARY_PATH HOME=/root $NS -a GPUGraphicsClockOffsetAllPerformanceLevels=0 \
+                                            -a GPUMemoryTransferRateOffsetAllPerformanceLevels=0 >/dev/null 2>&1
+  fi
+  pkill -f "Xorg $DISP -config $CONF" 2>/dev/null
+  echo "nvidia-oc: offsets cleared, control server stopped"
+}
+
+do_status() {
+  if server_up; then
+    echo "control server $DISP: up"
+    echo "  core offset   $(CORE_CUR) MHz"
+    echo "  memory offset $(MEM_CUR)"
+  else
+    echo "control server $DISP: down (no offset in force)"
+  fi
+  nvidia-smi --query-gpu=clocks.sm,clocks.max.sm,power.draw,power.default_limit,power.max_limit,temperature.gpu --format=csv,noheader,nounits 2>/dev/null |
+    awk -F', *' '{printf "  sm %s of %s MHz table | %s W of %s W default (%s W ceiling) | %s C\n", $1,$2,$3,$4,$5,$6}'
+  echo "  power limit settable: no (vBIOS refuses nvidia-smi -pl)"
+}
+
+# Apply offsets only, assuming the control server is already up. This is what
+# nvidia-oc.service calls, so the X server is supervised by systemd instead of
+# being backgrounded by this script.
+do_set() {
+  need_root
+  local core=0 mem=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --core) core="${2:-0}"; shift ;;
+      --mem)  mem="${2:-0}"; shift ;;
+      *) echo "nvidia-oc: unknown option $1" >&2; exit 2 ;;
+    esac
+    shift
+  done
+  server_up || { echo "nvidia-oc: no control server on $DISP" >&2; exit 1; }
+  env -u LD_LIBRARY_PATH HOME=/root $NS -a "GPUGraphicsClockOffsetAllPerformanceLevels=$core" \
+                                          -a "GPUMemoryTransferRateOffsetAllPerformanceLevels=$mem" >/dev/null 2>&1
+  [ "$(CORE_CUR)" = "$core" ] || { echo "nvidia-oc: driver refused offset $core" >&2; exit 1; }
+  echo "nvidia-oc: core offset ${core} MHz, memory ${mem}"
+}
+
+case "${1:-status}" in
+  on)     shift; do_on "$@" ;;
+  off)
+    need_root
+    if systemctl is-active --quiet nvidia-oc.service 2>/dev/null; then
+      systemctl stop nvidia-oc.service          # stop clears the offset too
+      echo "nvidia-oc: service stopped, offsets cleared"
+    else
+      do_off
+    fi ;;
+  set)    shift; do_set "$@" ;;
+  status) do_status ;;
+  *)      echo "usage: nvidia-oc {on [--core N] [--mem N]|off|set --core N|status}" >&2; exit 2 ;;
+esac

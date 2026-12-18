@@ -1,0 +1,32 @@
+#!/bin/bash
+# Switch CPU governor based on AC adapter state
+# AC: performance 80W | Battery: powersave 35W
+# TDP is written to BOTH RAPL interfaces because enforcement has varied by
+# kernel/firmware. Verify both readbacks and temperatures after changing this.
+# Later testing found higher values writable but not a CPU clock increase; see
+# docs/2026-12-18-gcc-turbo-equivalent-cpu-gpu-boost.md.
+
+AC_ONLINE=$(cat /sys/class/power_supply/ADP1/online 2>/dev/null || cat /sys/class/power_supply/AC*/online 2>/dev/null || echo 0)
+
+if [ "$AC_ONLINE" = "1" ]; then
+    GOVERNOR="performance"
+    EPP="performance"
+    EPB="0"
+    TDP="80000000"
+    HWPB="1"
+else
+    GOVERNOR="powersave"
+    EPP="balance_performance"
+    EPB="6"
+    TDP="35000000"
+    HWPB="0"
+fi
+
+echo $GOVERNOR | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor >/dev/null 2>&1
+echo $EPP | tee /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference >/dev/null 2>&1
+echo $EPB | tee /sys/devices/system/cpu/cpu*/power/energy_perf_bias >/dev/null 2>&1
+echo $TDP | tee /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw >/dev/null 2>&1
+echo $TDP | tee /sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw >/dev/null 2>&1
+echo $HWPB | tee /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost >/dev/null 2>&1
+
+echo "cpu-governor-switch: AC=$AC_ONLINE governor=$GOVERNOR EPP=$EPP TDP=$((TDP/1000000))W (MSR+MMIO) HWPboost=$HWPB"

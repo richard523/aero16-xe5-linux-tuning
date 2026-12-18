@@ -1,0 +1,151 @@
+# /etc/aorusctl/config.toml
+# Reference snapshot only; do not apply wholesale to another machine.
+# Only the measurements described in the accompanying docs were validated on
+# the source chassis. Review every profile and path before use.
+#
+# Every key is optional. Anything the hardware refuses is reported as "skipped"
+# and the rest of the profile still applies. `sudo aorusctl reset` undoes the lot.
+#
+# fan_mode      normal | silent | gaming | custom | auto | fixed
+# fan_speed     0-100, only bites in fixed/auto mode
+# fan_curve     up to 15 [temp_c, duty_pct] pairs, non-decreasing in both columns,
+#               written into the firmware's own curve; needs fan_mode = "custom"
+# cpu_pl1/pl2   package power limits in watts (RAPL long_term / short_term);
+#               deliberately unused in every profile below - see the note after
+#               this list
+# max_perf_pct  ceiling on intel_pstate's performance window, 20-100
+# turbo         true/false
+# governor      performance | powersave
+# epp           performance | balance_performance | balance_power | power
+# gpu_power_limit  watts, clamped to what the vBIOS allows. Most laptop vBIOSes
+#               ignore this outright, so it is reported as skipped there. Use
+#               gpu_clocks to cap a laptop GPU instead.
+# gpu_clocks    [min_mhz, max_mhz] hard clock lock, or "reset" to release one
+# gpu_boost     EC-side dynamic boost, 0-2
+# charge_limit  60-100
+# platform_profile  low-power | balanced | performance, if the firmware exposes it
+#
+# Measured on THIS machine (AERO 16 XE5, i7-12700H, RTX 3070 Ti Laptop 80 W,
+# BIOS FB09), 2026-12-18:
+#   cpu_pl1/pl2      NOT USED HERE, removed from every profile below. Both RAPL
+#                    domains publish constraint_0_max_power_uw = 45 W and aorusctl
+#                    clamps every write to that published max, so any cpu_pl1 above
+#                    45 lands as 45 - which would UNDO the 80 W that
+#                    /usr/local/bin/cpu-governor-switch sets at boot. That script
+#                    owns PL1/PL2 and writes both interfaces. Later testing found
+#                    higher values writable but not a clock increase; see
+#                    docs/2026-12-18-gcc-turbo-equivalent-cpu-gpu-boost.md.
+#   gpu_power_limit  dead knob on the stock vBIOS: it refuses nvidia-smi -pl
+#                    ("Changing power management limit is not supported"), so
+#                    power.limit reads N/A and the 80 W cap cannot be moved
+#                    through this interface.
+#                    Kept in the profiles because it is harmless and correct
+#                    elsewhere; it will report skipped here.
+#   gpu_boost        works (0-2), the only live GPU-power lever on this firmware
+#   platform_profile not exposed by this firmware
+
+
+[fans]
+# Top of the embedded controller's duty scale, which 100 percent maps onto.
+# The kernel driver passes duty straight through without clamping, and on this
+# family the EC range is 0-229 (0xE5) rather than 0-255. Writing 230 or more
+# lands outside it and the fans stop instead of speeding up. Lower this if your
+# model stops the fans below 100 percent; raise it to 255 if full speed feels
+# short on yours.
+duty_max = 229
+
+
+[daemon]
+# Software fan curve, used by aorusctld. It drives the fans in "fixed" mode from
+# the hottest of CPU package / GPU / EC sensors, and always restores the previous
+# fan mode when it stops. Only relevant if you prefer this over the firmware curve.
+enabled     = true
+interval    = 2.0      # seconds between samples
+hysteresis  = 3.0      # degrees the temperature must fall before duty drops
+# Tuned for this chassis on 2026-12-18. This EC does NOT run a temperature
+# table of its own: it holds the last duty written to fan_custom_speed and
+# ignores both the firmware mode (normal/silent/gaming read back but do not
+# change duty at a fixed temperature) and the 15-point curve register. So the
+# software curve below is the only thing that makes the fans track heat here.
+# Temps seen: ~60 C idle, 85-90 C EC under 80 W CPU load. 88 C -> 100%.
+guard_temp  = 90       # at or above this, fans go straight to guard_speed
+guard_speed = 100
+# Duty floor. 0 means the fans are allowed to stop completely at idle, which is
+# what you want for silence. The one caveat: if the daemon is SIGKILLed outside
+# systemd, the fans stay wherever it left them. Running it as aorusctld.service
+# covers that (ExecStopPost hands the fans back to the firmware even after a
+# kill). Set this to 15-20 if you would rather not rely on that.
+min_speed   = 20
+# Calibrated against the old NBFC setting (a flat 50% at 87 C) so this is never
+# less airflow than that, while staying off when the chassis is cold:
+#   60 C -> 20%   70 C -> 40%   78 C -> 55%   84 C -> 70%   88 C -> 85%   92 C -> 100%
+curve = [
+  [0,   0],
+  [50,  0],
+  [60, 20],
+  [70, 40],
+  [78, 55],
+  [84, 70],
+  [88, 85],
+  [92, 100],
+]
+
+
+[profiles.silent]
+fan_mode        = "silent"
+max_perf_pct    = 55
+turbo           = false
+epp             = "power"
+gpu_power_limit = 60
+gpu_clocks      = [210, 900]
+
+[profiles.balanced]
+fan_mode        = "normal"
+max_perf_pct    = 100
+turbo           = true
+governor        = "powersave"
+epp             = "balance_performance"
+gpu_power_limit = 105
+gpu_clocks      = "reset"
+
+[profiles.gaming]
+fan_mode        = "gaming"
+max_perf_pct    = 100
+turbo           = true
+epp             = "performance"
+gpu_power_limit = 140
+gpu_clocks      = "reset"
+gpu_boost       = 2
+
+[profiles.battery]
+fan_mode        = "silent"
+max_perf_pct    = 45
+turbo           = false
+governor        = "powersave"
+epp             = "power"
+gpu_power_limit = 45
+gpu_clocks      = [210, 700]
+charge_limit    = 80
+
+[profiles.cool]
+# Same headroom as balanced, but the fans start earlier so the chassis stays cooler.
+fan_mode        = "custom"
+fan_curve       = [[40,15],[50,25],[60,40],[68,55],[75,70],[82,85],[88,100]]
+turbo           = true
+epp             = "balance_performance"
+gpu_power_limit = 100
+gpu_clocks      = [210, 1600]
+
+
+[profiles.turbo]
+# The native equivalent of GCC's Turbo preset for this chassis: fans pinned at
+# full speed, CPU left at its verified stock policy, EC Dynamic Boost at max.
+# It deliberately carries no cpu_pl1/pl2 and no platform_profile - see the note
+# at the top of this file for why both are traps on this firmware.
+fan_mode        = "fixed"
+fan_speed       = 100
+max_perf_pct    = 100
+turbo           = true
+governor        = "performance"
+epp             = "performance"
+gpu_boost       = 2

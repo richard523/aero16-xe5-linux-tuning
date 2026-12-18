@@ -1,0 +1,25 @@
+[Unit]
+Description=NVIDIA dGPU clock offset (headless Coolbits control server on :2)
+Documentation=https://github.com/richard523/aero16-xe5-linux-tuning
+# After the graphical target on purpose: the compositor owns the GPU first, and
+# this server only needs the card, never scanout (UseDisplayDevice none).
+After=graphical.target systemd-modules-load.service
+ConditionPathExists=/dev/nvidia0
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/nvidia-oc.conf
+# Xorg stays in the foreground so systemd supervises it; the offset lives only
+# as long as this server, so the unit going away cleanly clears the offset.
+ExecStart=/usr/bin/Xorg :2 -config /etc/X11/nvidia-oc.conf -noreset -nolisten tcp -ac
+ExecStartPost=/bin/sh -c 'i=0; while [ $i -lt 30 ]; do /usr/local/bin/nvidia-oc set --core "${GPU_OC_CORE:-0}" --mem "${GPU_OC_MEM:-0}" >/dev/null 2>&1 && exit 0; i=$((i+1)); sleep 0.5; done; echo "nvidia-oc: could not apply the offset" >&2; exit 1'
+# ExecStop runs while the control server is still alive, so the offset can be
+# written back to 0 before the server (which owns it) disappears.
+ExecStop=/usr/local/bin/nvidia-oc set --core 0 --mem 0
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical.target

@@ -1,0 +1,161 @@
+#!/bin/bash
+# aero-turbo - the native equivalent of GCC's Turbo preset on the AERO 16 XE5.
+#
+#   sudo aero-turbo on      GCC Turbo: fans pinned full, CPU at its verified
+#                           stock policy, EC Dynamic Boost at max, GPU clocks unlocked
+#   sudo aero-turbo off     back to the machine's normal state (fan curve daemon,
+#                           AC/battery power policy, Dynamic Boost off)
+#   aero-turbo status       what is set right now, and what the hardware refuses
+#
+# Reference snapshot for this chassis; review paths and settings before reuse.
+# Deliberately does NOT touch what this firmware will not give us:
+#   - GPU power limit: nvidia-smi -pl is refused by the stock vBIOS
+#   - CPU above the verified stock 80/115 W policy: higher RAPL values were
+#     writable in testing but did not raise clocks because of thermal throttling;
+#     the TCC target and turbo-ratio tables are firmware-locked. See
+#     docs/2026-12-18-gcc-turbo-equivalent-cpu-gpu-boost.md.
+
+set -uo pipefail
+
+RAPL_MSR=/sys/class/powercap/intel-rapl:0
+RAPL_MMIO=/sys/class/powercap/intel-rapl-mmio:0
+AORUS=/sys/devices/platform/aorus_laptop
+AC=/sys/class/power_supply/ADP1/online
+PL1_W=80
+PL2_W=115
+
+die() { echo "aero-turbo: $*" >&2; exit 1; }
+need_root() { [ "$EUID" -eq 0 ] || die "run this with sudo"; }
+ac_online() { [ "$(cat "$AC" 2>/dev/null || echo 0)" = "1" ]; }
+
+set_rapl() {   # $1 = watts, $2 = constraint index
+  local dom
+  for dom in "$RAPL_MSR" "$RAPL_MMIO"; do
+    [ -w "$dom/constraint_$2_power_limit_uw" ] || continue
+    echo $(( $1 * 1000000 )) > "$dom/constraint_$2_power_limit_uw" 2>/dev/null || true
+  done
+}
+
+set_cpu_perf() {
+  local p
+  for p in /sys/devices/system/cpu/cpufreq/policy*; do
+    [ -d "$p" ] || continue
+    echo performance > "$p/scaling_governor" 2>/dev/null || true
+    echo performance > "$p/energy_performance_preference" 2>/dev/null || true
+  done
+  echo 0   > /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || true
+  echo 100 > /sys/devices/system/cpu/intel_pstate/max_perf_pct 2>/dev/null || true
+  echo 1   > /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost 2>/dev/null || true
+}
+
+do_off() {
+  need_root
+  # 1. undo whatever profile/knobs were changed. This has to happen BEFORE the
+  #    daemon starts: `aorusctl reset` rewrites the fan mode, and aorusctld
+  #    deliberately stands down and exits when someone else picks a fan mode,
+  #    which would leave the fans on a stale duty with nothing watching the
+  #    temperature (seen live on 2026-12-18: daemon inactive, duty 151/auto).
+  aorusctl reset >/dev/null 2>&1 || true
+  # 2. re-assert the AC/battery power policy that owns PL1/PL2 here
+  [ -x /usr/local/bin/cpu-governor-switch ] && /usr/local/bin/cpu-governor-switch >/dev/null 2>&1 || true
+  # 3. Dynamic Boost off, any clock lock released
+  [ -w "$AORUS/gpu_boost" ] && echo 0 > "$AORUS/gpu_boost" 2>/dev/null || true
+  nvidia-smi -rgc >/dev/null 2>&1 || true
+  # 4. the GPU clock offset is a BASELINE now, not part of Turbo: it is applied
+  #    at boot by nvidia-oc.service from /etc/nvidia-oc.conf and is deliberately
+  #    left alone here. Use `sudo nvidia-oc off` to remove it explicitly.
+  # 5. last, hand the fans back to the temperature curve. `restart`, not `start`:
+  #    `aorusctl reset` above rewrote the fan mode, which makes an already-running
+  #    daemon stand down and exit, so `start` on a live unit would be a no-op and
+  #    leave the fans unwatched (seen live 01:02: daemon inactive after off).
+  # --no-block avoids deadlocking the stop job, but the daemon deliberately
+  # stands down if the fan mode changes underneath it, so verify and retry once.
+  systemctl reset-failed aorusctld 2>/dev/null || true
+  systemctl --no-block restart aorusctld 2>/dev/null || true
+  sleep 2
+  if ! systemctl is-active --quiet aorusctld 2>/dev/null; then
+    systemctl reset-failed aorusctld 2>/dev/null || true
+    systemctl --no-block start aorusctld 2>/dev/null || true
+    sleep 2
+  fi
+  systemctl is-active --quiet aorusctld 2>/dev/null || \
+    echo "aero-turbo: warning - the fan daemon did not come back; fans are on the EC's held duty" >&2
+  if [ "${AERO_TURBO_FROM_UNIT:-0}" != "1" ] && systemctl is-active --quiet aero-turbo.service 2>/dev/null; then
+    echo "aero-turbo: off - also disabling Boot Turbo (systemctl disable --now aero-turbo.service)"
+    AERO_TURBO_FROM_UNIT=1 systemctl disable --now aero-turbo.service >/dev/null 2>&1 || true
+  fi
+  echo "aero-turbo: off - fans back on the curve, power policy restored, boost off"
+}
+
+do_on() {
+  need_root
+  [ -e "$AORUS/fan_mode" ] || die "aorus_laptop is not loaded - nothing to control"
+  if ! ac_online; then
+    die "on battery. GCC does not run Turbo on battery either, and the battery policy caps the CPU at 35 W. Plug in, or force with: aero-turbo on --battery"
+  fi
+  [ "${1:-}" = "--battery" ] && echo "aero-turbo: warning - forcing Turbo on battery"
+  # fans first: the daemon re-asserts its curve within ~2 s of anything else
+  systemctl stop aorusctld 2>/dev/null || true
+  aorusctl profile apply turbo >/dev/null 2>&1 || true
+  set_rapl "$PL1_W" 0
+  set_rapl "$PL2_W" 1
+  set_cpu_perf
+  [ -w "$AORUS/gpu_boost" ] && echo 2 > "$AORUS/gpu_boost" 2>/dev/null || true
+  nvidia-smi -rgc >/dev/null 2>&1 || true       # a stale lock could cap the SM clock
+  # clocks: the only GPU knob this vBIOS leaves us. +150 MHz took the SM table
+  # from 1635 to 1785 MHz (verified 2026-12-18); the power limit stays 80 W.
+  if [ -x /usr/local/bin/nvidia-oc ]; then
+    /usr/local/bin/nvidia-oc on --core "${GPU_OC_MHZ:-150}" >/dev/null 2>&1 &&       echo "aero-turbo: GPU clock offset +${GPU_OC_MHZ:-150} MHz (max SM $(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits) MHz)"
+  fi
+  echo "aero-turbo: on - fans 100%, PL1 ${PL1_W}W / PL2 ${PL2_W}W, performance governor/EPP, EC boost 2"
+}
+
+do_status() {
+  local m
+  echo "aero-turbo status"
+  echo
+  echo "CPU"
+  printf '  governor %-12s epp %-20s turbo %s  max_perf %s%%\n' \
+    "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)" \
+    "$(cat /sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference 2>/dev/null)" \
+    "$([ "$(cat /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null)" = 0 ] && echo on || echo off)" \
+    "$(cat /sys/devices/system/cpu/intel_pstate/max_perf_pct 2>/dev/null)"
+  for m in "$RAPL_MSR" "$RAPL_MMIO"; do
+    [ -e "$m/name" ] || continue
+    printf '  %-24s PL1 %s W   PL2 %s W   (max published %s W)\n' "$(basename "$m")" \
+      "$(( $(cat "$m/constraint_0_power_limit_uw" 2>/dev/null || echo 0) / 1000000 ))" \
+      "$(( $(cat "$m/constraint_1_power_limit_uw" 2>/dev/null || echo 0) / 1000000 ))" \
+      "$(( $(cat "$m/constraint_0_max_power_uw" 2>/dev/null || echo 0) / 1000000 ))"
+  done
+  echo
+  echo "GPU"
+  nvidia-smi --query-gpu=name,power.draw,power.default_limit,power.max_limit,clocks.sm,clocks.max.sm,temperature.gpu --format=csv,noheader,nounits 2>/dev/null |
+    awk -F', *' '{printf "  %s\n  draw %s W of %s W default (ceiling %s W)\n  sm %s MHz of %s MHz max   %s C\n", $1,$2,$3,$4,$5,$6,$7}'
+  printf '  Dynamic Boost %s (nvidia-powerd %s); EC gpu_boost %s\n' \
+    "$(grep -i 'Notebook Dynamic Boost' /proc/driver/nvidia/gpus/*/power 2>/dev/null | awk '{print $NF}')" \
+    "$(systemctl is-active nvidia-powerd 2>/dev/null)" \
+    "$(cat "$AORUS/gpu_boost" 2>/dev/null || echo n/a)"
+  if [ -x /usr/local/bin/nvidia-oc ]; then
+    echo "  $(/usr/local/bin/nvidia-oc status 2>/dev/null | head -1)"
+    echo "  $(/usr/local/bin/nvidia-oc status 2>/dev/null | sed -n '2p')"
+  fi
+  echo "  power limit settable: no - nvidia-smi -pl is refused by this vBIOS"
+  echo
+  echo "FANS"
+  if [ -e "$AORUS/fan_mode" ]; then
+    local h; h=$(echo "$AORUS"/hwmon/hwmon*)
+    printf '  mode %s  duty %s  rpm %s / %s   aorusctld %s\n' \
+      "$(cat "$AORUS/fan_mode")" "$(cat "$AORUS/fan_custom_speed")" \
+      "$(cat "$h/fan1_input" 2>/dev/null)" "$(cat "$h/fan2_input" 2>/dev/null)" \
+      "$(systemctl is-active aorusctld 2>/dev/null)"
+  else
+    echo "  aorus_laptop not loaded"
+  fi
+}
+
+case "${1:-status}" in
+  on)     do_on "${2:-}" ;;
+  off)    do_off ;;
+  status) do_status ;;
+  *)      echo "usage: aero-turbo {on|off|status}" >&2; exit 2 ;;
+esac
